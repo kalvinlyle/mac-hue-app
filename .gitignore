@@ -1,0 +1,22 @@
+# Swift / Xcode build outputs
+.build/
+.swiftpm/
+build/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+xcuserdata/
+
+# macOS & local files
+.DS_Store
+*.swp
+*~
+
+# Local credentials, backups & environment files
+credentials.json
+*.env
+.env*
+*backup*.json
+
+# Local design scratchpad
+mockup/
