@@ -379,14 +379,210 @@ public struct AccessoryHealth: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+public enum HueDeviceCategory: String, Codable, Sendable, CaseIterable {
+    case motionSensor = "Motion Sensors"
+    case switchButton = "Switches & Dials"
+    case light = "Lights"
+    case plug = "Smart Plugs"
+    case bridge = "Bridges"
+    case other = "Other"
+
+    public var singularLabel: String {
+        switch self {
+        case .motionSensor: return "Motion Sensor"
+        case .switchButton: return "Switch"
+        case .light: return "Light"
+        case .plug: return "Smart Plug"
+        case .bridge: return "Bridge"
+        case .other: return "Accessory"
+        }
+    }
+}
+
+public struct HueDevice: Identifiable, Codable, Sendable, Equatable {
+    public var id: String
+    public var bridgeId: String
+    public var bridgeName: String
+    public var name: String
+    public var productName: String
+    public var modelId: String
+    public var softwareVersion: String
+    public var archetype: String
+    public var category: HueDeviceCategory
+    public var isReachable: Bool
+    public var zigbeeStatus: String
+    public var roomId: String?
+    public var roomName: String?
+
+    // Power
+    public var powerResourceId: String?
+    public var batteryPercent: Int?
+    public var batteryState: String?
+
+    // Light / Plug
+    public var lightResourceId: String?
+
+    // Motion sensor
+    public var motionResourceId: String?
+    public var motionEnabled: Bool?
+    public var motionDetected: Bool?
+    public var motionSensitivity: Int?
+    public var motionSensitivityMax: Int?
+
+    // Ambient light level sensor
+    public var lightLevelResourceId: String?
+    public var lightLevelEnabled: Bool?
+    public var lightLevel: Int?
+
+    // Temperature sensor
+    public var temperatureResourceId: String?
+    public var temperatureEnabled: Bool?
+    public var temperatureC: Double?
+
+    // Buttons / Rotary dials
+    public var buttonResourceIds: [String]
+    public var rotaryResourceIds: [String]
+
+    public init(
+        id: String,
+        bridgeId: String,
+        bridgeName: String,
+        name: String,
+        productName: String,
+        modelId: String = "",
+        softwareVersion: String = "",
+        archetype: String = "",
+        category: HueDeviceCategory,
+        isReachable: Bool = true,
+        zigbeeStatus: String = "connected",
+        roomId: String? = nil,
+        roomName: String? = nil,
+        powerResourceId: String? = nil,
+        batteryPercent: Int? = nil,
+        batteryState: String? = nil,
+        lightResourceId: String? = nil,
+        motionResourceId: String? = nil,
+        motionEnabled: Bool? = nil,
+        motionDetected: Bool? = nil,
+        motionSensitivity: Int? = nil,
+        motionSensitivityMax: Int? = nil,
+        lightLevelResourceId: String? = nil,
+        lightLevelEnabled: Bool? = nil,
+        lightLevel: Int? = nil,
+        temperatureResourceId: String? = nil,
+        temperatureEnabled: Bool? = nil,
+        temperatureC: Double? = nil,
+        buttonResourceIds: [String] = [],
+        rotaryResourceIds: [String] = []
+    ) {
+        self.id = id
+        self.bridgeId = bridgeId
+        self.bridgeName = bridgeName
+        self.name = name
+        self.productName = productName
+        self.modelId = modelId
+        self.softwareVersion = softwareVersion
+        self.archetype = archetype
+        self.category = category
+        self.isReachable = isReachable
+        self.zigbeeStatus = zigbeeStatus
+        self.roomId = roomId
+        self.roomName = roomName
+        self.powerResourceId = powerResourceId
+        self.batteryPercent = batteryPercent.map { max(0, min(100, $0)) }
+        self.batteryState = batteryState
+        self.lightResourceId = lightResourceId
+        self.motionResourceId = motionResourceId
+        self.motionEnabled = motionEnabled
+        self.motionDetected = motionDetected
+        self.motionSensitivity = motionSensitivity
+        self.motionSensitivityMax = motionSensitivityMax
+        self.lightLevelResourceId = lightLevelResourceId
+        self.lightLevelEnabled = lightLevelEnabled
+        self.lightLevel = lightLevel
+        self.temperatureResourceId = temperatureResourceId
+        self.temperatureEnabled = temperatureEnabled
+        self.temperatureC = temperatureC
+        self.buttonResourceIds = buttonResourceIds
+        self.rotaryResourceIds = rotaryResourceIds
+    }
+
+    /// Converts Hue raw `light_level` (`10000 * log10(lux) + 1`) into approximate lux.
+    public var ambientLux: Double? {
+        guard let raw = lightLevel else { return nil }
+        if raw <= 0 { return 0 }
+        return pow(10.0, Double(raw - 1) / 10000.0)
+    }
+
+    public var summarySubtitle: String {
+        var parts: [String] = []
+        if let roomName, !roomName.isEmpty { parts.append(roomName) }
+        if !productName.isEmpty { parts.append(productName) }
+        if let detected = motionDetected {
+            if motionEnabled == false {
+                parts.append("Sensor paused")
+            } else {
+                parts.append(detected ? "Motion active" : "Idle")
+            }
+        }
+        if let t = temperatureC {
+            parts.append(String(format: "%.1f °C", t))
+        }
+        if !isReachable { parts.append("Unreachable") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct HueBehaviorScript: Identifiable, Codable, Sendable, Equatable {
+    public var id: String
+    public var bridgeId: String
+    public var name: String
+    public var category: String
+    public var description: String
+    public var version: String
+
+    public init(
+        id: String,
+        bridgeId: String,
+        name: String,
+        category: String = "automation",
+        description: String = "",
+        version: String = ""
+    ) {
+        self.id = id
+        self.bridgeId = bridgeId
+        self.name = name
+        self.category = category
+        self.description = description
+        self.version = version
+    }
+}
+
+public enum BridgeAutomationKind: String, Codable, Sendable, CaseIterable {
+    case motionSensor = "Motion Sensor"
+    case switchButton = "Switch / Button"
+    case wakeUp = "Wake Up"
+    case goToSleep = "Go to Sleep"
+    case schedule = "Schedule"
+    case timer = "Timer"
+    case other = "Custom"
+}
+
 public struct BridgeBehaviorInstance: Identifiable, Codable, Sendable, Equatable {
     public var id: String
     public var bridgeId: String
     public var bridgeName: String
     public var name: String
     public var scriptId: String
+    public var scriptName: String
+    public var scriptCategory: String
     public var isEnabled: Bool
     public var status: String
+    public var lastError: String
+    public var configurationJSON: String
+    public var sourceDeviceId: String?
+    public var targetRoomIds: [String]
+    public var kind: BridgeAutomationKind
 
     public init(
         id: String,
@@ -394,16 +590,30 @@ public struct BridgeBehaviorInstance: Identifiable, Codable, Sendable, Equatable
         bridgeName: String,
         name: String,
         scriptId: String,
+        scriptName: String = "",
+        scriptCategory: String = "",
         isEnabled: Bool,
-        status: String
+        status: String,
+        lastError: String = "",
+        configurationJSON: String = "{}",
+        sourceDeviceId: String? = nil,
+        targetRoomIds: [String] = [],
+        kind: BridgeAutomationKind = .other
     ) {
         self.id = id
         self.bridgeId = bridgeId
         self.bridgeName = bridgeName
         self.name = name
         self.scriptId = scriptId
+        self.scriptName = scriptName
+        self.scriptCategory = scriptCategory
         self.isEnabled = isEnabled
         self.status = status
+        self.lastError = lastError
+        self.configurationJSON = configurationJSON
+        self.sourceDeviceId = sourceDeviceId
+        self.targetRoomIds = targetRoomIds
+        self.kind = kind
     }
 }
 

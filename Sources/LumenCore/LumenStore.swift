@@ -13,12 +13,15 @@ public final class LumenStore: ObservableObject {
 
     @Published public var rooms: [HueRoom] = []
     @Published public var scenes: [HueScene] = []
+    @Published public var devices: [HueDevice] = []
+    @Published public var behaviorScripts: [HueBehaviorScript] = []
     @Published public var bridgeBehaviors: [BridgeBehaviorInstance] = []
     @Published public var macAutomations: [AutomationRule] = []
     @Published public var accessories: [AccessoryHealth] = []
     @Published public var events: [ActivityEvent] = []
 
     @Published public var selectedRoomId: String = ""
+    @Published public var selectedDeviceId: String = ""
     @Published public var dimmingMode: DimmingMode = .proportional
     @Published public var dynamicSpeed: Double = 0.55
 
@@ -81,8 +84,32 @@ public final class LumenStore: ObservableObject {
         rooms.first(where: { $0.id == selectedRoomId }) ?? rooms.first
     }
 
+    public var selectedDevice: HueDevice? {
+        devices.first(where: { $0.id == selectedDeviceId }) ?? devices.first
+    }
+
     public func scenes(forRoom room: HueRoom) -> [HueScene] {
         scenes.filter { $0.bridgeId == room.bridgeId && $0.roomId == room.id }
+    }
+
+    public func behaviors(forDevice device: HueDevice) -> [BridgeBehaviorInstance] {
+        bridgeBehaviors.filter { b in
+            guard b.bridgeId == device.bridgeId else { return false }
+            if b.sourceDeviceId == device.id { return true }
+            if let motId = device.motionResourceId, b.configurationJSON.contains(motId) { return true }
+            if device.buttonResourceIds.contains(where: { b.configurationJSON.contains($0) }) { return true }
+            return false
+        }
+    }
+
+    public func lightAndRoom(forDevice device: HueDevice) -> (room: HueRoom, light: HueLight)? {
+        guard let lid = device.lightResourceId else { return nil }
+        for room in rooms where room.bridgeId == device.bridgeId {
+            if let light = room.lights.first(where: { $0.id == lid }) {
+                return (room, light)
+            }
+        }
+        return nil
     }
 
     public func showToast(_ message: String) {
@@ -236,10 +263,15 @@ public final class LumenStore: ObservableObject {
         LocalBridgePersistence.saveBridges(bridges)
         rooms.removeAll { $0.bridgeId == bridgeId }
         scenes.removeAll { $0.bridgeId == bridgeId }
+        devices.removeAll { $0.bridgeId == bridgeId }
         accessories.removeAll { $0.bridgeId == bridgeId }
+        behaviorScripts.removeAll { $0.bridgeId == bridgeId }
         bridgeBehaviors.removeAll { $0.bridgeId == bridgeId }
         if !rooms.contains(where: { $0.id == selectedRoomId }) {
             selectedRoomId = rooms.first?.id ?? ""
+        }
+        if !devices.contains(where: { $0.id == selectedDeviceId }) {
+            selectedDeviceId = devices.first?.id ?? ""
         }
         logEvent(source: .system, summary: "Removed paired bridge", transport: "Local")
     }
@@ -362,20 +394,35 @@ public final class LumenStore: ObservableObject {
             scenes = mergedScenes.sorted { $0.name < $1.name }
         }
 
+        if let incomingDevices = snap.devices {
+            var mergedDev = devices.filter { $0.bridgeId != bridgeId }
+            mergedDev.append(contentsOf: incomingDevices)
+            devices = mergedDev.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+
         if let incomingAcc = snap.accessories {
             var mergedAcc = accessories.filter { $0.bridgeId != bridgeId }
             mergedAcc.append(contentsOf: incomingAcc)
             accessories = mergedAcc.sorted { $0.name < $1.name }
         }
 
+        if let incomingScripts = snap.behaviorScripts {
+            var mergedScripts = behaviorScripts.filter { $0.bridgeId != bridgeId }
+            mergedScripts.append(contentsOf: incomingScripts)
+            behaviorScripts = mergedScripts.sorted { $0.name < $1.name }
+        }
+
         if let incomingBeh = snap.behaviors {
             var mergedBeh = bridgeBehaviors.filter { $0.bridgeId != bridgeId }
             mergedBeh.append(contentsOf: incomingBeh)
-            bridgeBehaviors = mergedBeh.sorted { $0.name < $1.name }
+            bridgeBehaviors = mergedBeh.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
 
         if !rooms.contains(where: { $0.id == selectedRoomId }) {
             selectedRoomId = rooms.first?.id ?? ""
+        }
+        if !devices.contains(where: { $0.id == selectedDeviceId }) {
+            selectedDeviceId = devices.first?.id ?? ""
         }
     }
 
@@ -516,17 +563,33 @@ public final class LumenStore: ObservableObject {
                     }
 
                 case "motion":
+                    if let dIdx = devices.firstIndex(where: { $0.bridgeId == bridgeId && $0.motionResourceId == item.id }) {
+                        if let enabled = item.enabled { devices[dIdx].motionEnabled = enabled }
+                        if let detected = item.motion?.motion { devices[dIdx].motionDetected = detected }
+                    }
                     if let detected = item.motion?.motion {
                         var sensorName = "Motion sensor"
                         if let aIdx = accessories.firstIndex(where: { $0.bridgeId == bridgeId && $0.motionResourceId == item.id }) {
                             accessories[aIdx].motionDetected = detected
                             accessories[aIdx].rebuildDetail()
                             sensorName = accessories[aIdx].name
+                        } else if let dev = devices.first(where: { $0.bridgeId == bridgeId && $0.motionResourceId == item.id }) {
+                            sensorName = dev.name
                         }
                         logEvent(source: .sensor, summary: "\(bridgeName): \(sensorName) \(detected ? "detected movement" : "cleared")", transport: "SSE")
                     }
 
+                case "light_level":
+                    if let dIdx = devices.firstIndex(where: { $0.bridgeId == bridgeId && $0.lightLevelResourceId == item.id }) {
+                        if let enabled = item.enabled { devices[dIdx].lightLevelEnabled = enabled }
+                        if let ll = item.lightLevel { devices[dIdx].lightLevel = ll }
+                    }
+
                 case "temperature":
+                    if let dIdx = devices.firstIndex(where: { $0.bridgeId == bridgeId && $0.temperatureResourceId == item.id }) {
+                        if let enabled = item.enabled { devices[dIdx].temperatureEnabled = enabled }
+                        if let tempC = item.temperature?.temperature { devices[dIdx].temperatureC = tempC }
+                    }
                     if let tempC = item.temperature?.temperature,
                        let aIdx = accessories.firstIndex(where: { $0.bridgeId == bridgeId && $0.temperatureResourceId == item.id }) {
                         accessories[aIdx].temperatureC = tempC
@@ -534,9 +597,44 @@ public final class LumenStore: ObservableObject {
                     }
 
                 case "device_power":
-                    if let level = item.power_state?.battery_level,
-                       let aIdx = accessories.firstIndex(where: { $0.bridgeId == bridgeId && $0.powerResourceId == item.id }) {
-                        accessories[aIdx].batteryPercent = max(0, min(100, level))
+                    if let level = item.power_state?.battery_level {
+                        let clamped = max(0, min(100, level))
+                        if let dIdx = devices.firstIndex(where: { $0.bridgeId == bridgeId && $0.powerResourceId == item.id }) {
+                            devices[dIdx].batteryPercent = clamped
+                            if let state = item.power_state?.battery_state { devices[dIdx].batteryState = state }
+                        }
+                        if let aIdx = accessories.firstIndex(where: { $0.bridgeId == bridgeId && $0.powerResourceId == item.id }) {
+                            accessories[aIdx].batteryPercent = clamped
+                        }
+                    }
+
+                case "behavior_instance":
+                    if let bIdx = bridgeBehaviors.firstIndex(where: { $0.bridgeId == bridgeId && $0.id == item.id }) {
+                        if let enabled = item.enabled { bridgeBehaviors[bIdx].isEnabled = enabled }
+                        if let name = item.metadataName, !name.isEmpty { bridgeBehaviors[bIdx].name = name }
+                        if let status = item.behaviorStatus { bridgeBehaviors[bIdx].status = status }
+                        if let err = item.lastError { bridgeBehaviors[bIdx].lastError = err }
+                        if let cfgJSON = item.configurationJSON,
+                           let cfgDict = BridgeAutomationConfigCodec.parseJSONObject(cfgJSON) {
+                            bridgeBehaviors[bIdx].configurationJSON = cfgJSON
+                            bridgeBehaviors[bIdx].targetRoomIds = BridgeAutomationConfigCodec.extractTargetRoomIds(config: cfgDict)
+                            if let src = BridgeAutomationConfigCodec.extractSourceDeviceId(config: cfgDict) {
+                                bridgeBehaviors[bIdx].sourceDeviceId = src
+                            }
+                            bridgeBehaviors[bIdx].kind = BridgeAutomationConfigCodec.classify(
+                                scriptId: bridgeBehaviors[bIdx].scriptId,
+                                scriptName: bridgeBehaviors[bIdx].scriptName,
+                                config: cfgDict
+                            )
+                        }
+                    } else {
+                        needsStructuralRefresh = true
+                    }
+
+                case "device":
+                    if let name = item.metadataName, !name.isEmpty,
+                       let dIdx = devices.firstIndex(where: { $0.bridgeId == bridgeId && $0.id == item.id }) {
+                        devices[dIdx].name = name
                     }
 
                 default:
@@ -829,6 +927,153 @@ public final class LumenStore: ObservableObject {
         showToast("\(rooms[rIdx].name) → \(target.kelvin)K · \(target.brightness)%")
     }
 
+    // MARK: - Device Adjustments (Rename, Identify, Motion/Light/Temperature Sensors)
+
+    public func renameDevice(_ deviceId: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let dIdx = devices.firstIndex(where: { $0.id == deviceId })
+        else { return }
+        let oldName = devices[dIdx].name
+        devices[dIdx].name = trimmed
+        let dev = devices[dIdx]
+
+        // Also update matching light / accessory name optimistically
+        if let lid = dev.lightResourceId {
+            for rIdx in rooms.indices where rooms[rIdx].bridgeId == dev.bridgeId {
+                if let lIdx = rooms[rIdx].lights.firstIndex(where: { $0.id == lid }) {
+                    rooms[rIdx].lights[lIdx].name = trimmed
+                }
+            }
+        }
+        if let aIdx = accessories.firstIndex(where: { $0.id == deviceId }) {
+            accessories[aIdx].name = trimmed
+        }
+
+        if let bridge = bridges.first(where: { $0.id == dev.bridgeId }),
+           let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            Task {
+                do {
+                    try await client.renameDevice(bridgeIP: bridge.ipAddress, appKey: key, deviceId: dev.id, name: trimmed)
+                    logEvent(source: .manual, summary: "Renamed \"\(oldName)\" → \"\(trimmed)\"", transport: "HTTPS")
+                    showToast("Renamed to \"\(trimmed)\"")
+                } catch {
+                    showToast("Rename failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
+            }
+        }
+    }
+
+    public func identifyDevice(_ deviceId: String) {
+        guard let dev = devices.first(where: { $0.id == deviceId }),
+              let bridge = bridges.first(where: { $0.id == dev.bridgeId }),
+              let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id)
+        else { return }
+
+        Task {
+            do {
+                try await client.identifyDevice(bridgeIP: bridge.ipAddress, appKey: key, deviceId: dev.id)
+                logEvent(source: .manual, summary: "Identified \(dev.name)", transport: "HTTPS")
+                showToast("Blinking \(dev.name)…")
+            } catch {
+                showToast("Identify failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func setMotionSensorEnabled(_ deviceId: String, enabled: Bool) {
+        guard let dIdx = devices.firstIndex(where: { $0.id == deviceId }),
+              let motionId = devices[dIdx].motionResourceId
+        else { return }
+        devices[dIdx].motionEnabled = enabled
+        let dev = devices[dIdx]
+
+        if let bridge = bridges.first(where: { $0.id == dev.bridgeId }),
+           let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            Task {
+                do {
+                    try await client.updateMotionSensor(bridgeIP: bridge.ipAddress, appKey: key, motionId: motionId, enabled: enabled)
+                    logEvent(source: .manual, summary: "\(dev.name) motion sensor \(enabled ? "enabled" : "disabled")", transport: "HTTPS")
+                    showToast("\(dev.name) motion \(enabled ? "enabled" : "paused")")
+                } catch {
+                    showToast("Update failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
+            }
+        }
+    }
+
+    public func setMotionSensitivity(_ deviceId: String, sensitivity: Int) {
+        guard let dIdx = devices.firstIndex(where: { $0.id == deviceId }),
+              let motionId = devices[dIdx].motionResourceId
+        else { return }
+        let maxVal = devices[dIdx].motionSensitivityMax ?? 4
+        let clamped = max(0, min(maxVal, sensitivity))
+        devices[dIdx].motionSensitivity = clamped
+        let dev = devices[dIdx]
+
+        if let bridge = bridges.first(where: { $0.id == dev.bridgeId }),
+           let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            Task {
+                do {
+                    try await client.updateMotionSensor(bridgeIP: bridge.ipAddress, appKey: key, motionId: motionId, sensitivity: clamped)
+                    logEvent(source: .manual, summary: "\(dev.name) motion sensitivity → \(clamped)/\(maxVal)", transport: "HTTPS")
+                    showToast("\(dev.name) sensitivity set to \(clamped)/\(maxVal)")
+                } catch {
+                    showToast("Sensitivity update failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
+            }
+        }
+    }
+
+    public func setLightLevelSensorEnabled(_ deviceId: String, enabled: Bool) {
+        guard let dIdx = devices.firstIndex(where: { $0.id == deviceId }),
+              let llId = devices[dIdx].lightLevelResourceId
+        else { return }
+        devices[dIdx].lightLevelEnabled = enabled
+        let dev = devices[dIdx]
+
+        if let bridge = bridges.first(where: { $0.id == dev.bridgeId }),
+           let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            Task {
+                do {
+                    try await client.updateLightLevelSensor(bridgeIP: bridge.ipAddress, appKey: key, lightLevelId: llId, enabled: enabled)
+                    logEvent(source: .manual, summary: "\(dev.name) light sensor \(enabled ? "enabled" : "disabled")", transport: "HTTPS")
+                    showToast("\(dev.name) light sensor \(enabled ? "enabled" : "paused")")
+                } catch {
+                    showToast("Update failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
+            }
+        }
+    }
+
+    public func setTemperatureSensorEnabled(_ deviceId: String, enabled: Bool) {
+        guard let dIdx = devices.firstIndex(where: { $0.id == deviceId }),
+              let tmpId = devices[dIdx].temperatureResourceId
+        else { return }
+        devices[dIdx].temperatureEnabled = enabled
+        let dev = devices[dIdx]
+
+        if let bridge = bridges.first(where: { $0.id == dev.bridgeId }),
+           let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            Task {
+                do {
+                    try await client.updateTemperatureSensor(bridgeIP: bridge.ipAddress, appKey: key, temperatureId: tmpId, enabled: enabled)
+                    logEvent(source: .manual, summary: "\(dev.name) temperature sensor \(enabled ? "enabled" : "disabled")", transport: "HTTPS")
+                    showToast("\(dev.name) temperature sensor \(enabled ? "enabled" : "paused")")
+                } catch {
+                    showToast("Update failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Bridge Automations (Toggle, Edit, Create, Delete)
+
     public func toggleBridgeBehavior(_ behaviorId: String) {
         guard let idx = bridgeBehaviors.firstIndex(where: { $0.id == behaviorId }) else { return }
         let nextEnabled = !bridgeBehaviors[idx].isEnabled
@@ -838,10 +1083,102 @@ public final class LumenStore: ObservableObject {
         if let bridge = bridges.first(where: { $0.id == b.bridgeId }),
            let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
             Task {
-                try? await client.setBehaviorEnabled(bridgeIP: bridge.ipAddress, appKey: key, behaviorId: b.id, enabled: nextEnabled)
+                do {
+                    try await client.setBehaviorEnabled(bridgeIP: bridge.ipAddress, appKey: key, behaviorId: b.id, enabled: nextEnabled)
+                } catch {
+                    showToast("Toggle failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
             }
         }
         logEvent(source: .bridge, summary: "Bridge automation \"\(b.name)\" \(nextEnabled ? "enabled" : "disabled")", transport: "HTTPS")
+    }
+
+    public func updateBridgeBehavior(
+        behaviorId: String,
+        name: String,
+        enabled: Bool,
+        configurationJSON: String
+    ) async -> String? {
+        guard let idx = bridgeBehaviors.firstIndex(where: { $0.id == behaviorId }) else {
+            return "Automation not found."
+        }
+        guard let configDict = BridgeAutomationConfigCodec.parseJSONObject(configurationJSON) else {
+            return "Configuration JSON is invalid."
+        }
+        let b = bridgeBehaviors[idx]
+        guard let bridge = bridges.first(where: { $0.id == b.bridgeId }),
+              let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id)
+        else { return "Bridge credentials unavailable." }
+
+        do {
+            try await client.updateBehaviorInstance(
+                bridgeIP: bridge.ipAddress,
+                appKey: key,
+                behaviorId: b.id,
+                name: name,
+                enabled: enabled,
+                configuration: configDict
+            )
+            logEvent(source: .bridge, summary: "Updated bridge automation \"\(name)\"", transport: "HTTPS")
+            showToast("Saved \"\(name)\" to bridge")
+            await refreshRealBridges(silent: true)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func createBridgeBehavior(
+        bridgeId: String,
+        scriptId: String,
+        name: String,
+        enabled: Bool,
+        configurationJSON: String
+    ) async -> String? {
+        guard let configDict = BridgeAutomationConfigCodec.parseJSONObject(configurationJSON) else {
+            return "Configuration JSON is invalid."
+        }
+        guard let bridge = bridges.first(where: { $0.id == bridgeId }),
+              let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id)
+        else { return "Bridge credentials unavailable." }
+
+        do {
+            _ = try await client.createBehaviorInstance(
+                bridgeIP: bridge.ipAddress,
+                appKey: key,
+                scriptId: scriptId,
+                name: name,
+                enabled: enabled,
+                configuration: configDict
+            )
+            logEvent(source: .bridge, summary: "Created bridge automation \"\(name)\"", transport: "HTTPS")
+            showToast("Created \"\(name)\" on bridge")
+            await refreshRealBridges(silent: true)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func deleteBridgeBehavior(_ behaviorId: String) {
+        guard let idx = bridgeBehaviors.firstIndex(where: { $0.id == behaviorId }) else { return }
+        let b = bridgeBehaviors[idx]
+        bridgeBehaviors.remove(at: idx)
+
+        if let bridge = bridges.first(where: { $0.id == b.bridgeId }),
+           let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            Task {
+                do {
+                    try await client.deleteBehaviorInstance(bridgeIP: bridge.ipAddress, appKey: key, behaviorId: b.id)
+                    logEvent(source: .bridge, summary: "Deleted bridge automation \"\(b.name)\"", transport: "HTTPS")
+                    showToast("Deleted \"\(b.name)\"")
+                } catch {
+                    showToast("Delete failed: \(error.localizedDescription)")
+                    await refreshRealBridges(silent: true)
+                }
+            }
+        }
     }
 
     public func addMacAutomation(_ rule: AutomationRule) {
@@ -849,6 +1186,14 @@ public final class LumenStore: ObservableObject {
         LocalBridgePersistence.saveMacAutomations(macAutomations)
         logEvent(source: .mac, summary: "Added Mac automation \"\(rule.name)\"", transport: "Local")
         showToast("Added \"\(rule.name)\"")
+    }
+
+    public func updateMacAutomation(_ rule: AutomationRule) {
+        guard let idx = macAutomations.firstIndex(where: { $0.id == rule.id }) else { return }
+        macAutomations[idx] = rule
+        LocalBridgePersistence.saveMacAutomations(macAutomations)
+        logEvent(source: .mac, summary: "Updated Mac automation \"\(rule.name)\"", transport: "Local")
+        showToast("Updated \"\(rule.name)\"")
     }
 
     public func toggleMacAutomation(_ ruleId: String) {

@@ -4,6 +4,7 @@ import SwiftUI
 
 enum StudioTab: String, CaseIterable, Identifiable {
     case rooms = "Rooms & Lights"
+    case devices = "Devices"
     case automations = "Automations"
     case activity = "Activity & Health"
 
@@ -12,6 +13,7 @@ enum StudioTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .rooms: return "lightbulb.fill"
+        case .devices: return "sensor.tag.radiowaves.forward.fill"
         case .automations: return "clock.arrow.2.circlepath"
         case .activity: return "waveform.path.ecg"
         }
@@ -186,6 +188,8 @@ struct StudioRootView: View {
                     switch selectedTab {
                     case .rooms:
                         RoomsView(store: store) { showPairingSheet = true }
+                    case .devices:
+                        DevicesView(store: store)
                     case .automations:
                         AutomationsView(store: store)
                     case .activity:
@@ -226,6 +230,7 @@ struct StudioRootView: View {
     private func badgeCount(for tab: StudioTab) -> String {
         switch tab {
         case .rooms: return "\(store.rooms.count)"
+        case .devices: return "\(store.devices.count)"
         case .automations: return "\(store.bridgeBehaviors.count + store.macAutomations.count)"
         case .activity: return "\(store.events.count)"
         }

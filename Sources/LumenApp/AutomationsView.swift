@@ -5,6 +5,8 @@ import SwiftUI
 struct AutomationsView: View {
     @ObservedObject var store: LumenStore
     @State private var showRuleBuilder: Bool = false
+    @State private var editingMacRuleId: String? = nil
+    @State private var bridgeEditorMode: BehaviorEditorMode? = nil
 
     // Mac Rule Builder state — populated strictly from user's real rooms & scenes
     @State private var rbName: String = ""
@@ -26,21 +28,29 @@ struct AutomationsView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Automations")
                                 .font(.system(size: 22, weight: .bold))
-                            Text("Live Hue Bridge automations alongside your Mac-triggered rules.")
+                            Text("Create and edit Hue Bridge automations alongside your Mac-triggered rules.")
                                 .font(.system(size: 13))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
 
-                        Button(showRuleBuilder ? "Hide Rule Builder" : "+ New Mac Rule") {
+                        if let firstBridge = store.bridges.first {
+                            Button("+ New Bridge Automation") {
+                                bridgeEditorMode = .create(bridgeId: firstBridge.id, initialKind: .motionSensor)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LumenTheme.accent)
+                        }
+
+                        Button(showRuleBuilder ? "Hide Mac Builder" : "+ New Mac Rule") {
+                            editingMacRuleId = nil
                             if rbRoomId.isEmpty { rbRoomId = store.rooms.first?.id ?? "" }
                             if rbSceneId.isEmpty { rbSceneId = store.scenes.first?.id ?? "" }
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 showRuleBuilder.toggle()
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LumenTheme.accent)
+                        .buttonStyle(.bordered)
                         .disabled(store.rooms.isEmpty)
                     }
 
@@ -48,7 +58,7 @@ struct AutomationsView: View {
                     if showRuleBuilder, !store.rooms.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack {
-                                Text("New Mac-Aware Automation Rule")
+                                Text(editingMacRuleId == nil ? "New Mac-Aware Automation Rule" : "Edit Mac-Aware Automation Rule")
                                     .font(.system(size: 15, weight: .bold))
                                 PillBadge(text: "macOS Native", tint: LumenTheme.accent)
                                 Spacer()
@@ -131,20 +141,27 @@ struct AutomationsView: View {
 
                             HStack {
                                 Spacer()
-                                Button("Cancel") { showRuleBuilder = false }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                Button("Save Rule") {
+                                Button("Cancel") {
+                                    editingMacRuleId = nil
+                                    showRuleBuilder = false
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button(editingMacRuleId == nil ? "Save Rule" : "Update Rule") {
                                     let room = store.rooms.first(where: { $0.id == rbRoomId }) ?? store.rooms[0]
                                     let roomScenes = store.scenes(forRoom: room)
                                     let scene = roomScenes.first(where: { $0.id == rbSceneId }) ?? roomScenes.first
                                     let finalName = rbName.trimmingCharacters(in: .whitespaces).isEmpty
                                         ? "\(rbTrigger.rawValue) → \(room.name)"
                                         : rbName.trimmingCharacters(in: .whitespaces)
+                                    let existingEnabled = editingMacRuleId.flatMap { id in
+                                        store.macAutomations.first(where: { $0.id == id })?.isEnabled
+                                    } ?? true
                                     let rule = AutomationRule(
+                                        id: editingMacRuleId ?? UUID().uuidString,
                                         layer: .mac,
                                         name: finalName,
-                                        isEnabled: true,
+                                        isEnabled: existingEnabled,
                                         trigger: rbTrigger.rawValue,
                                         macTrigger: rbTrigger,
                                         targetRoomId: room.id,
@@ -156,7 +173,12 @@ struct AutomationsView: View {
                                         kelvin: rbActionType == .setBrightnessKelvin ? Int(rbKelvin) : nil,
                                         restorePriorState: rbTrigger == .cameraOnAir && rbRestorePrior
                                     )
-                                    store.addMacAutomation(rule)
+                                    if editingMacRuleId != nil {
+                                        store.updateMacAutomation(rule)
+                                    } else {
+                                        store.addMacAutomation(rule)
+                                    }
+                                    editingMacRuleId = nil
                                     rbName = ""
                                     showRuleBuilder = false
                                 }
@@ -181,7 +203,7 @@ struct AutomationsView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Bridge Automations")
                                         .font(.system(size: 15, weight: .bold))
-                                    Text("Fetched live from your Hue Bridge (runs even while Mac sleeps).")
+                                    Text("Runs directly on your Hue Bridge (even while Mac sleeps).")
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(.secondary)
                                 }
@@ -190,28 +212,50 @@ struct AutomationsView: View {
                             }
 
                             if store.bridgeBehaviors.isEmpty {
-                                Text("No bridge behavior instances reported by your bridge.")
+                                Text("No bridge automations yet. Click + New Bridge Automation above to create one.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                     .padding(10)
                             } else {
                                 ForEach(store.bridgeBehaviors) { b in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(b.name)
-                                                .font(.system(size: 13, weight: .semibold))
-                                            Text("\(b.bridgeName) · Status: \(b.status)")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(b.name)
+                                                        .font(.system(size: 13, weight: .semibold))
+                                                    PillBadge(text: b.kind.rawValue, tint: LumenTheme.info)
+                                                }
+                                                let roomNames = b.targetRoomIds.compactMap { rid in
+                                                    store.rooms.first(where: { $0.id == rid })?.name
+                                                }
+                                                let devName = b.sourceDeviceId.flatMap { did in
+                                                    store.devices.first(where: { $0.id == did })?.name
+                                                }
+                                                let subtitleParts: [String] = [
+                                                    devName.map { "Device: \($0)" },
+                                                    roomNames.isEmpty ? nil : "Rooms: \(roomNames.joined(separator: ", "))",
+                                                    b.status
+                                                ].compactMap { $0 }
+                                                Text(subtitleParts.joined(separator: " · "))
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Button("Edit") {
+                                                bridgeEditorMode = .edit(b)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+
+                                            Toggle("", isOn: Binding(
+                                                get: { b.isEnabled },
+                                                set: { _ in store.toggleBridgeBehavior(b.id) }
+                                            ))
+                                            .toggleStyle(.switch)
+                                            .controlSize(.mini)
+                                            .labelsHidden()
                                         }
-                                        Spacer()
-                                        Toggle("", isOn: Binding(
-                                            get: { b.isEnabled },
-                                            set: { _ in store.toggleBridgeBehavior(b.id) }
-                                        ))
-                                        .toggleStyle(.switch)
-                                        .controlSize(.mini)
-                                        .labelsHidden()
                                     }
                                     .padding(10)
                                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
@@ -249,6 +293,23 @@ struct AutomationsView: View {
                                             Text(rule.name)
                                                 .font(.system(size: 13, weight: .semibold))
                                             Spacer()
+                                            Button("Edit") {
+                                                editingMacRuleId = rule.id
+                                                rbName = rule.name
+                                                rbTrigger = rule.macTrigger ?? .cameraOnAir
+                                                rbRoomId = rule.targetRoomId
+                                                rbActionType = rule.actionType
+                                                rbSceneId = rule.sceneId ?? ""
+                                                rbBrightness = Double(rule.brightness ?? 80)
+                                                rbKelvin = Double(rule.kelvin ?? 4000)
+                                                rbRestorePrior = rule.restorePriorState
+                                                withAnimation(.easeInOut(duration: 0.18)) {
+                                                    showRuleBuilder = true
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+
                                             Button("Remove") {
                                                 store.deleteMacAutomation(rule.id)
                                             }
@@ -288,6 +349,11 @@ struct AutomationsView: View {
                 }
             }
             .padding(24)
+        }
+        .sheet(item: $bridgeEditorMode) { mode in
+            BehaviorEditorSheet(store: store, mode: mode) {
+                bridgeEditorMode = nil
+            }
         }
     }
 }

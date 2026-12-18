@@ -184,6 +184,7 @@ public struct CLIPv2Temperature: Decodable, Sendable {
     }
     public let id: String
     public let owner: CLIPv2Ref?
+    public let enabled: Bool?
     public let temperature: TempReport?
 }
 
@@ -191,16 +192,44 @@ public struct CLIPv2Motion: Decodable, Sendable {
     public struct MotionReport: Decodable, Sendable {
         public let motion: Bool?
     }
+    public struct Sensitivity: Decodable, Sendable {
+        public let status: String?
+        public let sensitivity: Int?
+        public let sensitivity_max: Int?
+    }
     public let id: String
     public let owner: CLIPv2Ref?
     public let enabled: Bool?
     public let motion: MotionReport?
+    public let sensitivity: Sensitivity?
+}
+
+public struct CLIPv2LightLevel: Decodable, Sendable {
+    public struct LightReport: Decodable, Sendable {
+        public let light_level: Int?
+        public let light_level_valid: Bool?
+    }
+    public let id: String
+    public let owner: CLIPv2Ref?
+    public let enabled: Bool?
+    public let light: LightReport?
 }
 
 public struct CLIPv2ZigbeeConnectivity: Decodable, Sendable {
     public let id: String
     public let owner: CLIPv2Ref?
     public let status: String?
+}
+
+public struct CLIPv2BehaviorScript: Decodable, Sendable {
+    public struct Metadata: Decodable, Sendable {
+        public let name: String?
+        public let category: String?
+    }
+    public let id: String
+    public let description: String?
+    public let version: String?
+    public let metadata: Metadata?
 }
 
 public struct CLIPv2BehaviorInstance: Decodable, Sendable {
@@ -218,12 +247,18 @@ public struct CLIPv2SSEEvent: Sendable {
     public struct Item: Sendable {
         public let id: String
         public let type: String
+        public let enabled: Bool?
+        public let metadataName: String?
+        public let behaviorStatus: String?
+        public let lastError: String?
+        public let configurationJSON: String?
         public let on: CLIPv2Light.OnState?
         public let dimming: CLIPv2Light.Dimming?
         public let color: CLIPv2Light.ColorInfo?
         public let color_temperature: CLIPv2Light.ColorTemp?
         public let gradient: CLIPv2Light.Gradient?
         public let motion: CLIPv2Motion.MotionReport?
+        public let lightLevel: Int?
         public let temperature: CLIPv2Temperature.TempReport?
         public let power_state: CLIPv2DevicePower.PowerState?
         public let status: SceneStatus?
@@ -243,7 +278,9 @@ public struct BridgeSnapshotResult: Sendable {
     public let rooms: [HueRoom]
     public let zones: [HueRoom]?
     public let scenes: [HueScene]?
+    public let devices: [HueDevice]?
     public let accessories: [AccessoryHealth]?
+    public let behaviorScripts: [HueBehaviorScript]?
     public let behaviors: [BridgeBehaviorInstance]?
     public let config: HueBridgeUnauthConfig?
 
@@ -251,14 +288,18 @@ public struct BridgeSnapshotResult: Sendable {
         rooms: [HueRoom],
         zones: [HueRoom]? = nil,
         scenes: [HueScene]? = nil,
+        devices: [HueDevice]? = nil,
         accessories: [AccessoryHealth]? = nil,
+        behaviorScripts: [HueBehaviorScript]? = nil,
         behaviors: [BridgeBehaviorInstance]? = nil,
         config: HueBridgeUnauthConfig? = nil
     ) {
         self.rooms = rooms
         self.zones = zones
         self.scenes = scenes
+        self.devices = devices
         self.accessories = accessories
+        self.behaviorScripts = behaviorScripts
         self.behaviors = behaviors
         self.config = config
     }
@@ -659,6 +700,29 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         return try await postResource(bridgeIP: bridgeIP, appKey: appKey, endpoint: "scene", payload: payload)
     }
 
+    public func fetchRawResourceDicts(
+        bridgeIP: String,
+        appKey: String,
+        endpoint: String
+    ) async throws -> [[String: Any]] {
+        guard let url = URL(string: "https://\(bridgeIP)/clip/v2/resource/\(endpoint)") else {
+            throw HueClientError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.setValue(appKey, forHTTPHeaderField: "hue-application-key")
+        let (data, response) = try await session.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+        if !(200...299).contains(status) {
+            throw HueClientError.httpError(status, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["data"] as? [[String: Any]]
+        else {
+            throw HueClientError.decodingError("Invalid JSON envelope from /\(endpoint)")
+        }
+        return items
+    }
+
     public func setBehaviorEnabled(
         bridgeIP: String,
         appKey: String,
@@ -671,6 +735,258 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             endpoint: "behavior_instance",
             id: behaviorId,
             payload: ["enabled": enabled]
+        )
+    }
+
+    public func updateBehaviorInstance(
+        bridgeIP: String,
+        appKey: String,
+        behaviorId: String,
+        name: String? = nil,
+        enabled: Bool? = nil,
+        configuration: [String: Any]? = nil
+    ) async throws {
+        var payload: [String: Any] = [:]
+        if let name { payload["metadata"] = ["name": name] }
+        if let enabled { payload["enabled"] = enabled }
+        if let configuration { payload["configuration"] = configuration }
+        try await putResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "behavior_instance",
+            id: behaviorId,
+            payload: payload
+        )
+    }
+
+    public func createBehaviorInstance(
+        bridgeIP: String,
+        appKey: String,
+        scriptId: String,
+        name: String,
+        enabled: Bool,
+        configuration: [String: Any]
+    ) async throws -> String? {
+        let payload: [String: Any] = [
+            "type": "behavior_instance",
+            "script_id": scriptId,
+            "enabled": enabled,
+            "metadata": ["name": name],
+            "configuration": configuration
+        ]
+        return try await postResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "behavior_instance",
+            payload: payload
+        )
+    }
+
+    public func deleteBehaviorInstance(
+        bridgeIP: String,
+        appKey: String,
+        behaviorId: String
+    ) async throws {
+        try await deleteResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "behavior_instance",
+            id: behaviorId
+        )
+    }
+
+    public func renameDevice(
+        bridgeIP: String,
+        appKey: String,
+        deviceId: String,
+        name: String
+    ) async throws {
+        try await putResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "device",
+            id: deviceId,
+            payload: ["metadata": ["name": name]]
+        )
+    }
+
+    public func identifyDevice(
+        bridgeIP: String,
+        appKey: String,
+        deviceId: String
+    ) async throws {
+        try await putResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "device",
+            id: deviceId,
+            payload: ["identify": ["action": "identify"]]
+        )
+    }
+
+    public func updateMotionSensor(
+        bridgeIP: String,
+        appKey: String,
+        motionId: String,
+        enabled: Bool? = nil,
+        sensitivity: Int? = nil
+    ) async throws {
+        var payload: [String: Any] = [:]
+        if let enabled { payload["enabled"] = enabled }
+        if let sensitivity { payload["sensitivity"] = ["sensitivity": max(0, sensitivity)] }
+        guard !payload.isEmpty else { return }
+        try await putResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "motion",
+            id: motionId,
+            payload: payload
+        )
+    }
+
+    public func updateLightLevelSensor(
+        bridgeIP: String,
+        appKey: String,
+        lightLevelId: String,
+        enabled: Bool
+    ) async throws {
+        try await putResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "light_level",
+            id: lightLevelId,
+            payload: ["enabled": enabled]
+        )
+    }
+
+    public func updateTemperatureSensor(
+        bridgeIP: String,
+        appKey: String,
+        temperatureId: String,
+        enabled: Bool
+    ) async throws {
+        try await putResource(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            endpoint: "temperature",
+            id: temperatureId,
+            payload: ["enabled": enabled]
+        )
+    }
+
+    /// Pure mapper for raw CLIP v2 `behavior_instance` JSON dictionaries (exposed for unit testing).
+    public static func mapBehaviorInstance(
+        _ raw: [String: Any],
+        bridgeId: String,
+        bridgeName: String,
+        scriptsById: [String: HueBehaviorScript]
+    ) -> BridgeBehaviorInstance? {
+        guard let id = raw["id"] as? String else { return nil }
+        let meta = raw["metadata"] as? [String: Any]
+        let name = (meta?["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Bridge Automation"
+        let scriptId = raw["script_id"] as? String ?? ""
+        let script = scriptsById[scriptId]
+        let scriptName = script?.name ?? ""
+        let scriptCategory = script?.category ?? ""
+        let enabled = raw["enabled"] as? Bool ?? false
+        let status = raw["status"] as? String ?? "unknown"
+        let lastError = raw["last_error"] as? String ?? ""
+        let configDict = raw["configuration"] as? [String: Any] ?? [:]
+        let dependees = raw["dependees"] as? [[String: Any]]
+        let configJSON = BridgeAutomationConfigCodec.prettyJSON(from: configDict)
+        let kind = BridgeAutomationConfigCodec.classify(scriptId: scriptId, scriptName: scriptName, config: configDict)
+        let sourceDeviceId = BridgeAutomationConfigCodec.extractSourceDeviceId(config: configDict, dependees: dependees)
+        let targetRoomIds = BridgeAutomationConfigCodec.extractTargetRoomIds(config: configDict)
+
+        return BridgeBehaviorInstance(
+            id: id,
+            bridgeId: bridgeId,
+            bridgeName: bridgeName,
+            name: name,
+            scriptId: scriptId,
+            scriptName: scriptName,
+            scriptCategory: scriptCategory,
+            isEnabled: enabled,
+            status: status,
+            lastError: lastError,
+            configurationJSON: configJSON,
+            sourceDeviceId: sourceDeviceId,
+            targetRoomIds: targetRoomIds,
+            kind: kind
+        )
+    }
+
+    /// Pure mapper for any CLIP v2 `device` into `HueDevice`.
+    public static func mapDevice(
+        _ dev: CLIPv2Device,
+        bridgeId: String,
+        bridgeName: String,
+        power: CLIPv2DevicePower?,
+        temp: CLIPv2Temperature?,
+        motion: CLIPv2Motion?,
+        lightLevel: CLIPv2LightLevel?,
+        light: CLIPv2Light?,
+        zigbeeStatus: String?,
+        roomId: String?,
+        roomName: String?
+    ) -> HueDevice {
+        let services = dev.services ?? []
+        let serviceTypes = Set(services.map(\.rtype))
+        let buttonIds = services.filter { $0.rtype == "button" }.map(\.rid)
+        let rotaryIds = services.filter { $0.rtype == "relative_rotary" }.map(\.rid)
+        let productName = dev.product_data?.product_name ?? "Hue Device"
+        let archetype = dev.metadata?.archetype ?? ""
+
+        let category: HueDeviceCategory
+        if serviceTypes.contains("bridge") {
+            category = .bridge
+        } else if motion != nil || serviceTypes.contains("motion") {
+            category = .motionSensor
+        } else if !buttonIds.isEmpty || !rotaryIds.isEmpty {
+            category = .switchButton
+        } else if light != nil || serviceTypes.contains("light") {
+            if archetype == "plug" || productName.localizedCaseInsensitiveContains("plug") {
+                category = .plug
+            } else {
+                category = .light
+            }
+        } else {
+            category = .other
+        }
+
+        let isReachable = (zigbeeStatus == nil) ? true : (zigbeeStatus == "connected")
+
+        return HueDevice(
+            id: dev.id,
+            bridgeId: bridgeId,
+            bridgeName: bridgeName,
+            name: dev.metadata?.name ?? productName,
+            productName: productName,
+            modelId: dev.product_data?.model_id ?? "",
+            softwareVersion: dev.product_data?.software_version ?? "",
+            archetype: archetype,
+            category: category,
+            isReachable: isReachable,
+            zigbeeStatus: zigbeeStatus ?? "connected",
+            roomId: roomId,
+            roomName: roomName,
+            powerResourceId: power?.id,
+            batteryPercent: power?.power_state?.battery_level,
+            batteryState: power?.power_state?.battery_state,
+            lightResourceId: light?.id ?? services.first(where: { $0.rtype == "light" })?.rid,
+            motionResourceId: motion?.id,
+            motionEnabled: motion?.enabled,
+            motionDetected: motion?.motion?.motion,
+            motionSensitivity: motion?.sensitivity?.sensitivity,
+            motionSensitivityMax: motion?.sensitivity?.sensitivity_max,
+            lightLevelResourceId: lightLevel?.id,
+            lightLevelEnabled: lightLevel?.enabled,
+            lightLevel: lightLevel?.light?.light_level,
+            temperatureResourceId: temp?.id,
+            temperatureEnabled: temp?.enabled,
+            temperatureC: temp?.temperature?.temperature,
+            buttonResourceIds: buttonIds,
+            rotaryResourceIds: rotaryIds
         )
     }
 
@@ -788,7 +1104,7 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         return rawLights.map { Self.mapLight($0, bridgeId: bridgeId, isReachable: true) }
     }
 
-    /// Loads ALL real rooms, zones, lights, scenes, accessories (batteries/temp/motion/connectivity), and bridge automations (behavior_instance).
+    /// Loads ALL real rooms, zones, lights, scenes, devices (lights/plugs/sensors/switches/bridge), accessories, scripts, and bridge automations (behavior_instance).
     public func loadBridgeSnapshot(bridge: HueBridgeConfig, appKey: String) async throws -> BridgeSnapshotResult {
         async let configTask = fetchUnauthConfig(ipAddress: bridge.ipAddress)
         async let lightsTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "light", as: CLIPv2Light.self)
@@ -799,8 +1115,10 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         async let powerTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "device_power", as: CLIPv2DevicePower.self)
         async let tempTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "temperature", as: CLIPv2Temperature.self)
         async let motionTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "motion", as: CLIPv2Motion.self)
+        async let lightLevelTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "light_level", as: CLIPv2LightLevel.self)
         async let zigbeeTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "zigbee_connectivity", as: CLIPv2ZigbeeConnectivity.self)
-        async let behaviorTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "behavior_instance", as: CLIPv2BehaviorInstance.self)
+        async let scriptsTask = fetchResources(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "behavior_script", as: CLIPv2BehaviorScript.self)
+        async let behaviorTask = fetchRawResourceDicts(bridgeIP: bridge.ipAddress, appKey: appKey, endpoint: "behavior_instance")
 
         let rawConfig = await configTask
         let rawLights = try await lightsTask
@@ -811,21 +1129,40 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         let rawPower: [CLIPv2DevicePower]? = try? await powerTask
         let rawTemp: [CLIPv2Temperature]? = try? await tempTask
         let rawMotion: [CLIPv2Motion]? = try? await motionTask
+        let rawLightLevel: [CLIPv2LightLevel]? = try? await lightLevelTask
         let rawZigbee = (try? await zigbeeTask) ?? []
-        let rawBehaviors: [CLIPv2BehaviorInstance]? = try? await behaviorTask
+        let rawScripts: [CLIPv2BehaviorScript]? = try? await scriptsTask
+        let rawBehaviors: [[String: Any]]? = try? await behaviorTask
 
-        let reachabilityByDevice: [String: Bool] = Dictionary(uniqueKeysWithValues: rawZigbee.compactMap { z in
-            guard let ownerId = z.owner?.rid else { return nil }
-            return (ownerId, z.status == "connected")
+        let bridgeDisplayName = rawConfig?.name ?? bridge.name
+
+        let zigbeeStatusByDevice: [String: String] = Dictionary(uniqueKeysWithValues: rawZigbee.compactMap { z in
+            guard let ownerId = z.owner?.rid, let st = z.status else { return nil }
+            return (ownerId, st)
         })
+        let reachabilityByDevice: [String: Bool] = zigbeeStatusByDevice.mapValues { $0 == "connected" }
 
         let mappedLightsById: [String: HueLight] = Dictionary(uniqueKeysWithValues: rawLights.map { rl in
             let reachable = rl.owner.flatMap { reachabilityByDevice[$0.rid] } ?? true
             return (rl.id, Self.mapLight(rl, bridgeId: bridge.id, isReachable: reachable))
         })
+        let rawLightByOwner: [String: CLIPv2Light] = Dictionary(uniqueKeysWithValues: rawLights.compactMap { rl in
+            rl.owner.map { ($0.rid, rl) }
+        })
 
         let lightsByOwner: [String: [HueLight]] = Dictionary(grouping: rawLights) { $0.owner?.rid ?? "" }
             .mapValues { $0.compactMap { mappedLightsById[$0.id] } }
+
+        // Map device -> room for room display on every device
+        var roomInfoByDevice: [String: (id: String, name: String)] = [:]
+        for grp in rawRooms {
+            let rName = grp.metadata?.name ?? grp.id
+            for ref in (grp.children ?? []) {
+                if ref.rtype == "device" {
+                    roomInfoByDevice[ref.rid] = (grp.id, rName)
+                }
+            }
+        }
 
         let mapGroups: ([CLIPv2RoomOrZone]) -> [HueRoom] = { groups in
             groups.compactMap { grp in
@@ -849,7 +1186,7 @@ public final class HueCLIPv2Client: @unchecked Sendable {
                 return HueRoom(
                     id: grp.id,
                     bridgeId: bridge.id,
-                    bridgeName: rawConfig?.name ?? bridge.name,
+                    bridgeName: bridgeDisplayName,
                     name: grp.metadata?.name ?? grp.id,
                     isZone: grp.type == "zone",
                     groupedLightId: groupedLightId,
@@ -868,7 +1205,7 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             list.map { Self.mapScene($0, bridgeId: bridge.id) }.sorted { $0.name < $1.name }
         }
 
-        // Real accessories (switches, motion sensors, buttons, battery-powered devices)
+        // Sensor & power lookup by device owner
         let powerByOwner = Dictionary(uniqueKeysWithValues: (rawPower ?? []).compactMap { p in
             p.owner.map { ($0.rid, p) }
         })
@@ -878,11 +1215,31 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         let motionByOwner = Dictionary(uniqueKeysWithValues: (rawMotion ?? []).compactMap { m in
             m.owner.map { ($0.rid, m) }
         })
+        let lightLevelByOwner = Dictionary(uniqueKeysWithValues: (rawLightLevel ?? []).compactMap { ll in
+            ll.owner.map { ($0.rid, ll) }
+        })
 
-        // Only replace accessories when devices AND all auxiliary sensor endpoints succeeded,
-        // so a transient failure on /device_power, /temperature, or /motion never erases live readings or SSE IDs.
-        let accessoriesLoadedCompletely = rawDevices != nil && rawPower != nil && rawTemp != nil && rawMotion != nil
-        let accessories: [AccessoryHealth]? = accessoriesLoadedCompletely ? rawDevices?.compactMap { dev in
+        // ALL devices on the bridge
+        let devicesLoadedCompletely = rawDevices != nil && rawPower != nil && rawTemp != nil && rawMotion != nil
+        let devices: [HueDevice]? = devicesLoadedCompletely ? rawDevices?.map { dev in
+            let roomInfo = roomInfoByDevice[dev.id]
+            return Self.mapDevice(
+                dev,
+                bridgeId: bridge.id,
+                bridgeName: bridgeDisplayName,
+                power: powerByOwner[dev.id],
+                temp: tempByOwner[dev.id],
+                motion: motionByOwner[dev.id],
+                lightLevel: lightLevelByOwner[dev.id],
+                light: rawLightByOwner[dev.id],
+                zigbeeStatus: zigbeeStatusByDevice[dev.id],
+                roomId: roomInfo?.id,
+                roomName: roomInfo?.name
+            )
+        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending } : nil
+
+        // Real accessories (switches, motion sensors, buttons, battery-powered devices)
+        let accessories: [AccessoryHealth]? = devicesLoadedCompletely ? rawDevices?.compactMap { dev in
             let pwr = powerByOwner[dev.id]
             let tmp = tempByOwner[dev.id]
             let mot = motionByOwner[dev.id]
@@ -892,7 +1249,7 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             var acc = AccessoryHealth(
                 id: dev.id,
                 bridgeId: bridge.id,
-                bridgeName: rawConfig?.name ?? bridge.name,
+                bridgeName: bridgeDisplayName,
                 name: dev.metadata?.name ?? dev.product_data?.product_name ?? "Accessory",
                 productName: dev.product_data?.product_name ?? "Hue Accessory",
                 detail: "",
@@ -908,26 +1265,35 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             return acc
         }.sorted { $0.name < $1.name } : nil
 
-        // Real bridge-side automations (CLIP v2 behavior_instance)
-        let behaviors: [BridgeBehaviorInstance]? = rawBehaviors.map { list in
-            list.map { b in
-                BridgeBehaviorInstance(
-                    id: b.id,
+        // Bridge behavior scripts
+        let behaviorScripts: [HueBehaviorScript]? = rawScripts.map { list in
+            list.map { s in
+                HueBehaviorScript(
+                    id: s.id,
                     bridgeId: bridge.id,
-                    bridgeName: rawConfig?.name ?? bridge.name,
-                    name: b.metadata?.name ?? "Bridge Automation",
-                    scriptId: b.script_id ?? "",
-                    isEnabled: b.enabled ?? false,
-                    status: b.status ?? "unknown"
+                    name: s.metadata?.name ?? s.id,
+                    category: s.metadata?.category ?? "automation",
+                    description: s.description ?? "",
+                    version: s.version ?? ""
                 )
             }.sorted { $0.name < $1.name }
+        }
+        let scriptsById = Dictionary(uniqueKeysWithValues: (behaviorScripts ?? []).map { ($0.id, $0) })
+
+        // Real bridge-side automations (CLIP v2 behavior_instance with full configuration)
+        let behaviors: [BridgeBehaviorInstance]? = rawBehaviors.map { list in
+            list.compactMap { raw in
+                Self.mapBehaviorInstance(raw, bridgeId: bridge.id, bridgeName: bridgeDisplayName, scriptsById: scriptsById)
+            }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
 
         return BridgeSnapshotResult(
             rooms: rooms,
             zones: zones,
             scenes: scenes,
+            devices: devices,
             accessories: accessories,
+            behaviorScripts: behaviorScripts,
             behaviors: behaviors,
             config: rawConfig
         )
@@ -1041,6 +1407,16 @@ public final class HueCLIPv2Client: @unchecked Sendable {
                     return nil
                 }
 
+                // Support both `light.light_level` and CLIP v2.2 `light.light_level_report.light_level`
+                let lightLevel: Int? = (dict["light"] as? [String: Any]).flatMap { l in
+                    if let val = (l["light_level"] as? NSNumber)?.intValue { return val }
+                    if let rep = l["light_level_report"] as? [String: Any],
+                       let val = (rep["light_level"] as? NSNumber)?.intValue {
+                        return val
+                    }
+                    return nil
+                }
+
                 // Support both `temperature.temperature` and CLIP v2.2 `temperature.temperature_report.temperature`
                 let temp: CLIPv2Temperature.TempReport? = (dict["temperature"] as? [String: Any]).flatMap { t in
                     if let val = (t["temperature"] as? NSNumber)?.doubleValue {
@@ -1060,20 +1436,32 @@ public final class HueCLIPv2Client: @unchecked Sendable {
                     )
                 }
 
-                // `status` is an object `{"active": "..."}` on scenes, but a String on zigbee_connectivity — handle safely!
+                // `status` is an object `{"active": "..."}` on scenes, but a String on zigbee_connectivity & behavior_instance — handle safely!
                 let sceneStatus: CLIPv2SSEEvent.SceneStatus? = (dict["status"] as? [String: Any]).map { st in
                     CLIPv2SSEEvent.SceneStatus(active: st["active"] as? String)
                 }
+                let behaviorStatus: String? = (type == "behavior_instance") ? (dict["status"] as? String) : nil
+                let metadataName: String? = (dict["metadata"] as? [String: Any])?["name"] as? String
+                let lastError: String? = (type == "behavior_instance") ? (dict["last_error"] as? String) : nil
+                let configurationJSON: String? = (type == "behavior_instance")
+                    ? (dict["configuration"] as? [String: Any]).map { BridgeAutomationConfigCodec.prettyJSON(from: $0) }
+                    : nil
 
                 return CLIPv2SSEEvent.Item(
                     id: id,
                     type: type,
+                    enabled: dict["enabled"] as? Bool,
+                    metadataName: metadataName,
+                    behaviorStatus: behaviorStatus,
+                    lastError: lastError,
+                    configurationJSON: configurationJSON,
                     on: onState,
                     dimming: dimming,
                     color: colorInfo,
                     color_temperature: colorTemp,
                     gradient: gradient,
                     motion: motion,
+                    lightLevel: lightLevel,
                     temperature: temp,
                     power_state: powerState,
                     status: sceneStatus
