@@ -175,6 +175,102 @@ public struct HueRoom: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+public struct HueSceneLightAction: Identifiable, Codable, Sendable, Equatable {
+    public var lightId: String
+    public var isOn: Bool
+    public var brightness: Int? // 1...100
+    public var hexColor: String? // "#rrggbb" when in color mode
+    public var kelvin: Int? // 2000...6500 when in white/color-temperature mode
+    public var gradientStops: [String]
+
+    public var id: String { lightId }
+
+    public init(
+        lightId: String,
+        isOn: Bool = true,
+        brightness: Int? = nil,
+        hexColor: String? = nil,
+        kelvin: Int? = nil,
+        gradientStops: [String] = []
+    ) {
+        self.lightId = lightId
+        self.isOn = isOn
+        self.brightness = brightness.map { max(1, min(100, $0)) }
+        self.hexColor = hexColor
+        self.kelvin = kelvin.map { max(2000, min(6500, $0)) }
+        self.gradientStops = gradientStops
+    }
+
+    public init(from light: HueLight) {
+        self.lightId = light.id
+        self.isOn = light.isOn
+        self.brightness = light.brightness
+        if light.isGradient && !light.gradientStops.isEmpty {
+            self.hexColor = nil
+            self.kelvin = nil
+            self.gradientStops = light.gradientStops
+        } else if light.supportsKelvin, let k = light.kelvin {
+            self.hexColor = nil
+            self.kelvin = k
+            self.gradientStops = []
+        } else if light.supportsColor, let hex = light.hexColor {
+            self.hexColor = hex
+            self.kelvin = nil
+            self.gradientStops = []
+        } else {
+            self.hexColor = nil
+            self.kelvin = nil
+            self.gradientStops = []
+        }
+    }
+}
+
+public struct HueScenePalette: Codable, Sendable, Equatable {
+    public struct ColorEntry: Codable, Sendable, Equatable {
+        public var hex: String
+        public var brightness: Double?
+        public var xy: CIEXY?
+
+        public init(hex: String, brightness: Double? = nil, xy: CIEXY? = nil) {
+            self.hex = hex
+            self.brightness = brightness.map { max(1.0, min(100.0, $0)) }
+            self.xy = xy
+        }
+    }
+
+    public struct ColorTemperatureEntry: Codable, Sendable, Equatable {
+        public var mirek: Int
+        public var brightness: Double?
+
+        public init(mirek: Int, brightness: Double? = nil) {
+            self.mirek = max(153, min(500, mirek))
+            self.brightness = brightness.map { max(1.0, min(100.0, $0)) }
+        }
+    }
+
+    public var colors: [ColorEntry]
+    public var colorTemperatures: [ColorTemperatureEntry]
+    public var dimming: [Double]
+
+    public init(
+        colors: [ColorEntry] = [],
+        colorTemperatures: [ColorTemperatureEntry] = [],
+        dimming: [Double] = []
+    ) {
+        self.colors = colors
+        self.colorTemperatures = colorTemperatures
+        self.dimming = dimming.map { max(1.0, min(100.0, $0)) }
+    }
+
+    public var isEmpty: Bool {
+        colors.isEmpty && colorTemperatures.isEmpty
+    }
+
+    public var displayHexColors: [String] {
+        colors.map(\.hex) + colorTemperatures.map { ColorMath.hex(fromKelvin: ColorMath.kelvin(fromMirek: $0.mirek)) }
+    }
+}
+
 public struct HueScene: Identifiable, Codable, Sendable, Equatable {
     public var id: String
     public var bridgeId: String
@@ -185,6 +281,8 @@ public struct HueScene: Identifiable, Codable, Sendable, Equatable {
     public var brightness: Int? // reported by bridge when present
     public var kelvin: Int? // reported by bridge when present
     public var paletteHex: [String] // strictly bridge-reported palette colors (empty if none)
+    public var palette: HueScenePalette? // structured bridge palette preserving color_temperature & per-entry brightness
+    public var actions: [HueSceneLightAction]
 
     public init(
         id: String,
@@ -195,7 +293,9 @@ public struct HueScene: Identifiable, Codable, Sendable, Equatable {
         dynamicSpeed: Double? = nil,
         brightness: Int? = nil,
         kelvin: Int? = nil,
-        paletteHex: [String] = []
+        paletteHex: [String] = [],
+        palette: HueScenePalette? = nil,
+        actions: [HueSceneLightAction] = []
     ) {
         self.id = id
         self.bridgeId = bridgeId
@@ -206,6 +306,27 @@ public struct HueScene: Identifiable, Codable, Sendable, Equatable {
         self.brightness = brightness.map { max(1, min(100, $0)) }
         self.kelvin = kelvin.map { max(2000, min(6500, $0)) }
         self.paletteHex = paletteHex
+        self.palette = palette
+        self.actions = actions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, bridgeId, roomId, name, isDynamic, dynamicSpeed, brightness, kelvin, paletteHex, palette, actions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        bridgeId = try c.decode(String.self, forKey: .bridgeId)
+        roomId = try c.decodeIfPresent(String.self, forKey: .roomId)
+        name = try c.decode(String.self, forKey: .name)
+        isDynamic = try c.decodeIfPresent(Bool.self, forKey: .isDynamic) ?? false
+        dynamicSpeed = try c.decodeIfPresent(Double.self, forKey: .dynamicSpeed)
+        brightness = try c.decodeIfPresent(Int.self, forKey: .brightness)
+        kelvin = try c.decodeIfPresent(Int.self, forKey: .kelvin)
+        paletteHex = try c.decodeIfPresent([String].self, forKey: .paletteHex) ?? []
+        palette = try c.decodeIfPresent(HueScenePalette.self, forKey: .palette)
+        actions = try c.decodeIfPresent([HueSceneLightAction].self, forKey: .actions) ?? []
     }
 }
 

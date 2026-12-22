@@ -5,7 +5,8 @@ struct RoomsView: View {
     @ObservedObject var store: LumenStore
     var openPairing: () -> Void
     @State private var bridgeFilter: String = "all"
-    @State private var showCreateSceneSheet: Bool = false
+    @State private var sceneEditorMode: SceneEditorMode?
+    @State private var pendingDeleteScene: HueScene?
 
     private var filteredRooms: [HueRoom] {
         store.rooms.filter { bridgeFilter == "all" || $0.bridgeId == bridgeFilter }
@@ -103,7 +104,9 @@ struct RoomsView: View {
                             RoomInspectorView(
                                 room: room,
                                 store: store,
-                                onCreateScene: { showCreateSceneSheet = true }
+                                onCreateScene: { sceneEditorMode = .create(roomId: room.id) },
+                                onEditScene: { scene in sceneEditorMode = .edit(scene: scene) },
+                                onDeleteScene: { scene in pendingDeleteScene = scene }
                             )
                         }
                     }
@@ -111,15 +114,28 @@ struct RoomsView: View {
             }
             .padding(24)
         }
-        .sheet(isPresented: $showCreateSceneSheet) {
-            if let room = store.selectedRoom {
-                CreateSceneSheet(room: room) { name, isDynamic in
-                    store.createSceneFromCurrentRoom(name: name, roomId: room.id, isDynamic: isDynamic)
-                    showCreateSceneSheet = false
-                } onCancel: {
-                    showCreateSceneSheet = false
-                }
+        .sheet(item: $sceneEditorMode) { mode in
+            SceneEditorSheet(store: store, mode: mode) {
+                sceneEditorMode = nil
             }
+        }
+        .alert(
+            "Delete Scene?",
+            isPresented: Binding(
+                get: { pendingDeleteScene != nil },
+                set: { if !$0 { pendingDeleteScene = nil } }
+            ),
+            presenting: pendingDeleteScene
+        ) { scene in
+            Button("Cancel", role: .cancel) {
+                pendingDeleteScene = nil
+            }
+            Button("Delete", role: .destructive) {
+                store.deleteScene(scene.id)
+                pendingDeleteScene = nil
+            }
+        } message: { scene in
+            Text("Delete \"\(scene.name)\" from your Hue Bridge? This cannot be undone.")
         }
     }
 }
@@ -214,6 +230,8 @@ private struct RoomInspectorView: View {
     let room: HueRoom
     @ObservedObject var store: LumenStore
     let onCreateScene: () -> Void
+    let onEditScene: (HueScene) -> Void
+    let onDeleteScene: (HueScene) -> Void
 
     private var roomScenes: [HueScene] {
         store.scenes(forRoom: room)
@@ -323,16 +341,52 @@ private struct RoomInspectorView: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    Button {
-                                        store.deleteScene(scene.id)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .font(.system(size: 10))
+                                    HStack(spacing: 4) {
+                                        Button {
+                                            onEditScene(scene)
+                                        } label: {
+                                            Image(systemName: "pencil")
+                                                .font(.system(size: 10))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                        .help("Edit scene")
+
+                                        Button {
+                                            onDeleteScene(scene)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 10))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                        .help("Delete scene from bridge")
                                     }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.secondary)
                                     .padding(6)
-                                    .help("Delete scene from bridge")
+                                }
+                                .contextMenu {
+                                    Button("Apply Scene") {
+                                        store.applyScene(scene.id, toRoom: room.id)
+                                    }
+                                    Button("Edit Scene…") {
+                                        onEditScene(scene)
+                                    }
+                                    Button("Duplicate Scene") {
+                                        store.duplicateScene(scene.id)
+                                    }
+                                    if store.rooms.count > 1 {
+                                        Menu("Copy to Room") {
+                                            ForEach(store.rooms.filter { $0.id != room.id }) { dest in
+                                                Button(dest.name) {
+                                                    store.duplicateScene(scene.id, targetRoomId: dest.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Divider()
+                                    Button("Delete Scene…", role: .destructive) {
+                                        onDeleteScene(scene)
+                                    }
                                 }
                             }
                         }
@@ -526,40 +580,5 @@ private struct LightControlRow: View {
         }
         .padding(10)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-private struct CreateSceneSheet: View {
-    let room: HueRoom
-    let onCreate: (String, Bool) -> Void
-    let onCancel: () -> Void
-
-    @State private var name: String = ""
-    @State private var isDynamic: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Save Current \"\(room.name)\" State as Bridge Scene")
-                .font(.system(size: 17, weight: .bold))
-
-            Form {
-                TextField("Scene Name", text: $name)
-                Toggle("Enable Dynamic Palette ✦", isOn: $isDynamic)
-            }
-            .formStyle(.grouped)
-
-            HStack {
-                Spacer()
-                Button("Cancel", action: onCancel)
-                Button("Save to Bridge") {
-                    onCreate(name.trimmingCharacters(in: .whitespaces), isDynamic)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(LumenTheme.accent)
-                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 400)
     }
 }

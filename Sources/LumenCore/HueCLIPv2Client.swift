@@ -141,10 +141,13 @@ public struct CLIPv2Scene: Decodable, Sendable {
     }
     public struct SceneAction: Decodable, Sendable {
         public struct ActionBody: Decodable, Sendable {
+            public let on: CLIPv2Light.OnState?
             public let dimming: CLIPv2Light.Dimming?
             public let color: CLIPv2Light.ColorInfo?
             public let color_temperature: CLIPv2Light.ColorTemp?
+            public let gradient: CLIPv2Light.Gradient?
         }
+        public let target: CLIPv2Ref?
         public let action: ActionBody?
     }
     public let id: String
@@ -662,6 +665,126 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         }
     }
 
+    /// Builds a CLIP v2 scene payload for POST (create) or PUT (update).
+    /// Passing `nil` for `actions`, `paletteHex`, and `structuredPalette` omits those fields so PUT updates preserve existing bridge state.
+    public static func buildScenePayload(
+        name: String,
+        group: (id: String, isZone: Bool)? = nil,
+        actions: [HueSceneLightAction]? = nil,
+        isDynamic: Bool,
+        speed: Double,
+        paletteHex: [String]? = nil,
+        structuredPalette: HueScenePalette? = nil
+    ) -> [String: Any] {
+        var payload: [String: Any] = [
+            "metadata": ["name": name],
+            "auto_dynamic": isDynamic,
+            "speed": max(0.0, min(1.0, speed))
+        ]
+        if let group {
+            payload["group"] = ["rid": group.id, "rtype": group.isZone ? "zone" : "room"]
+        }
+        if let actions {
+            let encodedActions: [[String: Any]] = actions.map { item in
+                var action: [String: Any] = [
+                    "on": ["on": item.isOn]
+                ]
+                if item.isOn {
+                    if let bri = item.brightness {
+                        action["dimming"] = ["brightness": Double(max(1, min(100, bri)))]
+                    }
+                    if !item.gradientStops.isEmpty {
+                        let points: [[String: Any]] = item.gradientStops.prefix(5).map { hex in
+                            let xy = ColorMath.xy(fromHex: hex)
+                            return ["color": ["xy": ["x": xy.x, "y": xy.y]]]
+                        }
+                        action["gradient"] = ["points": points]
+                    } else if let hex = item.hexColor {
+                        let xy = ColorMath.xy(fromHex: hex)
+                        action["color"] = ["xy": ["x": xy.x, "y": xy.y]]
+                    } else if let k = item.kelvin {
+                        action["color_temperature"] = ["mirek": ColorMath.mirek(fromKelvin: k)]
+                    }
+                }
+                return [
+                    "target": ["rid": item.lightId, "rtype": "light"],
+                    "action": action
+                ]
+            }
+            payload["actions"] = encodedActions
+        }
+
+        if isDynamic {
+            if let sp = structuredPalette, !sp.isEmpty {
+                let onBris = (actions ?? []).filter(\.isOn).compactMap(\.brightness)
+                let fallbackBri = sp.dimming.first ?? (onBris.isEmpty ? 100.0 : Double(onBris.reduce(0, +)) / Double(onBris.count))
+                let colorEntries: [[String: Any]] = sp.colors.prefix(9).map { entry in
+                    let xy = entry.xy ?? ColorMath.xy(fromHex: entry.hex)
+                    var dict: [String: Any] = ["color": ["xy": ["x": xy.x, "y": xy.y]]]
+                    dict["dimming"] = ["brightness": entry.brightness ?? fallbackBri]
+                    return dict
+                }
+                let ctEntries: [[String: Any]] = sp.colorTemperatures.prefix(1).map { entry in
+                    var dict: [String: Any] = ["color_temperature": ["mirek": entry.mirek]]
+                    dict["dimming"] = ["brightness": entry.brightness ?? fallbackBri]
+                    return dict
+                }
+                let dimmingEntries: [[String: Any]] = (sp.dimming.isEmpty ? [fallbackBri] : sp.dimming).prefix(1).map {
+                    ["brightness": $0]
+                }
+                payload["palette"] = [
+                    "color": colorEntries,
+                    "dimming": dimmingEntries,
+                    "color_temperature": ctEntries
+                ]
+            } else if let rawPalette = paletteHex {
+                let cleanPalette = rawPalette.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                if !cleanPalette.isEmpty {
+                    let onBris = (actions ?? []).filter(\.isOn).compactMap(\.brightness)
+                    let avgBri = onBris.isEmpty ? 100.0 : Double(onBris.reduce(0, +)) / Double(onBris.count)
+                    let colorEntries: [[String: Any]] = cleanPalette.prefix(9).map { hex in
+                        let xy = ColorMath.xy(fromHex: hex)
+                        return [
+                            "color": ["xy": ["x": xy.x, "y": xy.y]],
+                            "dimming": ["brightness": avgBri]
+                        ]
+                    }
+                    payload["palette"] = [
+                        "color": colorEntries,
+                        "dimming": [["brightness": avgBri]],
+                        "color_temperature": []
+                    ]
+                }
+            }
+        }
+
+        return payload
+    }
+
+    /// Creates a real scene on the Hue Bridge from explicit per-light actions.
+    public func createSceneOnBridge(
+        bridgeIP: String,
+        appKey: String,
+        name: String,
+        room: HueRoom,
+        actions: [HueSceneLightAction],
+        isDynamic: Bool,
+        speed: Double,
+        paletteHex: [String]? = nil,
+        structuredPalette: HueScenePalette? = nil
+    ) async throws -> String? {
+        let payload = Self.buildScenePayload(
+            name: name,
+            group: (id: room.id, isZone: room.isZone),
+            actions: actions,
+            isDynamic: isDynamic,
+            speed: speed,
+            paletteHex: paletteHex,
+            structuredPalette: structuredPalette
+        )
+        return try await postResource(bridgeIP: bridgeIP, appKey: appKey, endpoint: "scene", payload: payload)
+    }
+
     /// Creates a real scene on the Hue Bridge from a room's current light states.
     public func createSceneOnBridge(
         bridgeIP: String,
@@ -671,33 +794,42 @@ public final class HueCLIPv2Client: @unchecked Sendable {
         isDynamic: Bool,
         speed: Double
     ) async throws -> String? {
-        let actions: [[String: Any]] = room.lights.map { light in
-            var action: [String: Any] = [
-                "on": ["on": light.isOn]
-            ]
-            if let bri = light.brightness {
-                action["dimming"] = ["brightness": Double(bri)]
-            }
-            if light.supportsColor, let hex = light.hexColor {
-                let xy = ColorMath.xy(fromHex: hex)
-                action["color"] = ["xy": ["x": xy.x, "y": xy.y]]
-            } else if light.supportsKelvin, let k = light.kelvin {
-                action["color_temperature"] = ["mirek": ColorMath.mirek(fromKelvin: k)]
-            }
-            return [
-                "target": ["rid": light.id, "rtype": "light"],
-                "action": action
-            ]
-        }
+        let actions = room.lights.map { HueSceneLightAction(from: $0) }
+        return try await createSceneOnBridge(
+            bridgeIP: bridgeIP,
+            appKey: appKey,
+            name: name,
+            room: room,
+            actions: actions,
+            isDynamic: isDynamic,
+            speed: speed,
+            paletteHex: isDynamic ? room.lights.compactMap(\.hexColor) : nil
+        )
+    }
 
-        let payload: [String: Any] = [
-            "metadata": ["name": name],
-            "group": ["rid": room.id, "rtype": room.isZone ? "zone" : "room"],
-            "actions": actions,
-            "auto_dynamic": isDynamic,
-            "speed": max(0.0, min(1.0, speed))
-        ]
-        return try await postResource(bridgeIP: bridgeIP, appKey: appKey, endpoint: "scene", payload: payload)
+    /// Updates an existing scene in place on the Hue Bridge via PUT /clip/v2/resource/scene/{id}.
+    /// Pass `nil` for `actions`, `paletteHex`, and `structuredPalette` to leave those fields untouched on the bridge.
+    public func updateSceneOnBridge(
+        bridgeIP: String,
+        appKey: String,
+        sceneId: String,
+        name: String,
+        actions: [HueSceneLightAction]? = nil,
+        isDynamic: Bool,
+        speed: Double,
+        paletteHex: [String]? = nil,
+        structuredPalette: HueScenePalette? = nil
+    ) async throws {
+        let payload = Self.buildScenePayload(
+            name: name,
+            group: nil,
+            actions: actions,
+            isDynamic: isDynamic,
+            speed: speed,
+            paletteHex: paletteHex,
+            structuredPalette: structuredPalette
+        )
+        try await putResource(bridgeIP: bridgeIP, appKey: appKey, endpoint: "scene", id: sceneId, payload: payload)
     }
 
     public func fetchRawResourceDicts(
@@ -1033,11 +1165,17 @@ public final class HueCLIPv2Client: @unchecked Sendable {
     /// Pure CLIP v2 scene mapper — strictly reflects bridge-reported palette, brightness, and kelvin.
     public static func mapScene(_ sc: CLIPv2Scene, bridgeId: String) -> HueScene {
         var palette: [String] = []
+        var structuredColors: [HueScenePalette.ColorEntry] = []
+        var structuredCTs: [HueScenePalette.ColorTemperatureEntry] = []
+        let structuredDimming: [Double] = sc.palette?.dimming?.map(\.brightness) ?? []
 
         if let colorEntries = sc.palette?.color {
             for entry in colorEntries {
                 if let xy = entry.color?.xy {
-                    palette.append(ColorMath.hex(fromXY: CIEXY(x: xy.x, y: xy.y)))
+                    let cie = CIEXY(x: xy.x, y: xy.y)
+                    let hex = ColorMath.hex(fromXY: cie)
+                    palette.append(hex)
+                    structuredColors.append(HueScenePalette.ColorEntry(hex: hex, brightness: entry.dimming?.brightness, xy: cie))
                 }
             }
         }
@@ -1045,9 +1183,14 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             for entry in ctEntries {
                 if let ct = entry.color_temperature, let mirek = ct.mirek, (ct.mirek_valid ?? true) {
                     palette.append(ColorMath.hex(fromKelvin: ColorMath.kelvin(fromMirek: mirek)))
+                    structuredCTs.append(HueScenePalette.ColorTemperatureEntry(mirek: mirek, brightness: entry.dimming?.brightness))
                 }
             }
         }
+        let structuredPalette: HueScenePalette? = (structuredColors.isEmpty && structuredCTs.isEmpty && structuredDimming.isEmpty)
+            ? nil
+            : HueScenePalette(colors: structuredColors, colorTemperatures: structuredCTs, dimming: structuredDimming)
+
         if palette.isEmpty, let actions = sc.actions {
             for act in actions {
                 if let xy = act.action?.color?.xy {
@@ -1081,6 +1224,31 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             return nil
         }()
 
+        let mappedActions: [HueSceneLightAction] = (sc.actions ?? []).compactMap { act in
+            guard let targetId = act.target?.rid else { return nil }
+            let body = act.action
+            let isOn = body?.on?.on ?? true
+            let bri = body?.dimming.map { Int(round($0.brightness)) }
+            let hex: String? = body?.color?.xy.map { ColorMath.hex(fromXY: CIEXY(x: $0.x, y: $0.y)) }
+            let kelvin: Int? = {
+                guard let ct = body?.color_temperature, let mirek = ct.mirek, (ct.mirek_valid ?? true) else {
+                    return nil
+                }
+                return ColorMath.kelvin(fromMirek: mirek)
+            }()
+            let stops: [String] = body?.gradient?.points?.compactMap { pt in
+                pt.color?.xy.map { ColorMath.hex(fromXY: CIEXY(x: $0.x, y: $0.y)) }
+            } ?? []
+            return HueSceneLightAction(
+                lightId: targetId,
+                isOn: isOn,
+                brightness: bri,
+                hexColor: hex,
+                kelvin: kelvin,
+                gradientStops: stops
+            )
+        }
+
         // Per Hue CLIP v2 spec, ALL scenes carry a default speed (e.g. 0.5).
         // Only scenes with auto_dynamic == true are actually dynamic scenes.
         let isDynamicScene = sc.auto_dynamic ?? false
@@ -1094,7 +1262,9 @@ public final class HueCLIPv2Client: @unchecked Sendable {
             dynamicSpeed: isDynamicScene ? sc.speed : nil,
             brightness: sceneBrightness,
             kelvin: sceneKelvin,
-            paletteHex: palette
+            paletteHex: palette,
+            palette: structuredPalette,
+            actions: mappedActions
         )
     }
 

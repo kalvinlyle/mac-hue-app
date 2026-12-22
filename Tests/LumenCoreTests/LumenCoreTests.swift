@@ -755,4 +755,272 @@ struct LumenCoreTests {
         #expect(buttons["old-btn-1"] == nil)
         #expect(buttons["new-btn-1"] != nil)
     }
+
+    @Test("CLIP v2 scene mapping decodes per-light actions and buildScenePayload encodes create & update cleanly")
+    func clipv2SceneActionsAndPayloadBuilder() throws {
+        let sceneJSON = """
+        {
+          "id": "sc-42",
+          "metadata": { "name": "Evening Studio" },
+          "group": { "rid": "room-1", "rtype": "room" },
+          "auto_dynamic": true,
+          "speed": 0.65,
+          "actions": [
+            {
+              "target": { "rid": "l1", "rtype": "light" },
+              "action": {
+                "on": { "on": true },
+                "dimming": { "brightness": 80.0 },
+                "color_temperature": { "mirek": 333, "mirek_valid": true }
+              }
+            },
+            {
+              "target": { "rid": "l2", "rtype": "light" },
+              "action": {
+                "on": { "on": false }
+              }
+            }
+          ]
+        }
+        """
+        let raw = try JSONDecoder().decode(CLIPv2Scene.self, from: Data(sceneJSON.utf8))
+        let mapped = HueCLIPv2Client.mapScene(raw, bridgeId: "b1")
+        #expect(mapped.name == "Evening Studio")
+        #expect(mapped.isDynamic == true)
+        #expect(mapped.dynamicSpeed == 0.65)
+        #expect(mapped.actions.count == 2)
+        #expect(mapped.actions[0].lightId == "l1")
+        #expect(mapped.actions[0].isOn == true)
+        #expect(mapped.actions[0].brightness == 80)
+        #expect(mapped.actions[0].kelvin == ColorMath.kelvin(fromMirek: 333))
+        #expect(mapped.actions[1].lightId == "l2")
+        #expect(mapped.actions[1].isOn == false)
+
+        // Build create payload (with group & dynamic palette)
+        let createPayload = HueCLIPv2Client.buildScenePayload(
+            name: "Aurora",
+            group: (id: "room-1", isZone: false),
+            actions: [
+                HueSceneLightAction(lightId: "l1", isOn: true, brightness: 70, hexColor: "#4ecdc4"),
+                HueSceneLightAction(lightId: "l2", isOn: false)
+            ],
+            isDynamic: true,
+            speed: 0.4,
+            paletteHex: ["#4ecdc4", "#7c8cff"]
+        )
+        #expect((createPayload["metadata"] as? [String: Any])?["name"] as? String == "Aurora")
+        #expect((createPayload["group"] as? [String: Any])?["rid"] as? String == "room-1")
+        #expect(createPayload["auto_dynamic"] as? Bool == true)
+        #expect((createPayload["actions"] as? [[String: Any]])?.count == 2)
+        let palette = try #require(createPayload["palette"] as? [String: Any])
+        #expect((palette["color"] as? [[String: Any]])?.count == 2)
+
+        // Build update payload (no group field, nil actions & palette omits them to preserve bridge state)
+        let nameOnlyPayload = HueCLIPv2Client.buildScenePayload(
+            name: "Aurora Renamed",
+            group: nil,
+            actions: nil,
+            isDynamic: true,
+            speed: 0.72,
+            paletteHex: nil
+        )
+        #expect(nameOnlyPayload["group"] == nil)
+        #expect(nameOnlyPayload["actions"] == nil)
+        #expect(nameOnlyPayload["palette"] == nil)
+        #expect((nameOnlyPayload["metadata"] as? [String: Any])?["name"] as? String == "Aurora Renamed")
+        #expect(nameOnlyPayload["speed"] as? Double == 0.72)
+
+        // Structured palette preserves per-entry brightness and color_temperature entries
+        let structuredPalette = HueScenePalette(
+            colors: [
+                HueScenePalette.ColorEntry(hex: "#4ecdc4", brightness: 35.0),
+                HueScenePalette.ColorEntry(hex: "#7c8cff", brightness: 90.0)
+            ],
+            colorTemperatures: [
+                HueScenePalette.ColorTemperatureEntry(mirek: 333, brightness: 60.0)
+            ],
+            dimming: [70.0]
+        )
+        let structuredPayload = HueCLIPv2Client.buildScenePayload(
+            name: "Mixed Palette",
+            group: nil,
+            actions: nil,
+            isDynamic: true,
+            speed: 0.5,
+            structuredPalette: structuredPalette
+        )
+        let encodedPalette = try #require(structuredPayload["palette"] as? [String: Any])
+        let encodedColors = try #require(encodedPalette["color"] as? [[String: Any]])
+        let encodedCTs = try #require(encodedPalette["color_temperature"] as? [[String: Any]])
+        #expect(encodedColors.count == 2)
+        #expect((encodedColors[0]["dimming"] as? [String: Any])?["brightness"] as? Double == 35.0)
+        #expect((encodedColors[1]["dimming"] as? [String: Any])?["brightness"] as? Double == 90.0)
+        #expect(encodedCTs.count == 1)
+        #expect((encodedCTs[0]["color_temperature"] as? [String: Any])?["mirek"] as? Int == 333)
+        #expect((encodedCTs[0]["dimming"] as? [String: Any])?["brightness"] as? Double == 60.0)
+
+        // Exact bridge xy coordinates are preserved for untouched swatches when another swatch is edited
+        let paletteSceneJSON = """
+        {
+          "id": "sc-pal",
+          "metadata": { "name": "Pastel" },
+          "group": { "rid": "room-1", "rtype": "room" },
+          "auto_dynamic": true,
+          "speed": 0.5,
+          "palette": {
+            "color": [
+              { "color": { "xy": { "x": 0.3127, "y": 0.3290 } }, "dimming": { "brightness": 80.0 } },
+              { "color": { "xy": { "x": 0.6500, "y": 0.3200 } }, "dimming": { "brightness": 55.0 } }
+            ],
+            "color_temperature": [],
+            "dimming": [{ "brightness": 80.0 }]
+          }
+        }
+        """
+        let rawPaletteScene = try JSONDecoder().decode(CLIPv2Scene.self, from: Data(paletteSceneJSON.utf8))
+        let mappedPaletteScene = HueCLIPv2Client.mapScene(rawPaletteScene, bridgeId: "b1")
+        var editedPalette = try #require(mappedPaletteScene.palette)
+        // Edit only the second swatch (clearing its cached xy)
+        editedPalette.colors[1].hex = "#4ecdc4"
+        editedPalette.colors[1].xy = nil
+
+        let reencoded = HueCLIPv2Client.buildScenePayload(
+            name: "Pastel",
+            group: nil,
+            actions: nil,
+            isDynamic: true,
+            speed: 0.5,
+            structuredPalette: editedPalette
+        )
+        let reencodedPalette = try #require(reencoded["palette"] as? [String: Any])
+        let reencodedColors = try #require(reencodedPalette["color"] as? [[String: Any]])
+        let untouchedXY = try #require((reencodedColors[0]["color"] as? [String: Any])?["xy"] as? [String: Any])
+        #expect(untouchedXY["x"] as? Double == 0.3127)
+        #expect(untouchedXY["y"] as? Double == 0.3290)
+        #expect((reencodedColors[0]["dimming"] as? [String: Any])?["brightness"] as? Double == 80.0)
+        #expect((reencodedColors[1]["dimming"] as? [String: Any])?["brightness"] as? Double == 55.0)
+    }
+
+    @Test("Scene management: partial edit preservation, per-scene speed, gradient preview clearing, and delete error handling")
+    @MainActor
+    func sceneManagementStoreOperations() async throws {
+        // Legacy HueScene JSON without `actions` key decodes cleanly
+        let legacyJSON = """
+        {"id":"sc-old","bridgeId":"b1","roomId":"r1","name":"Warm","isDynamic":false,"paletteHex":["#ffd18c"]}
+        """
+        let decodedLegacy = try JSONDecoder().decode(HueScene.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.actions.isEmpty)
+
+        let store = LumenStore(autoConnect: false)
+        var room = makeTestRoom()
+        room.activeSceneId = "sc-1"
+        store.rooms = [room]
+        store.dynamicSpeed = 0.55
+
+        let originalAction = HueSceneLightAction(lightId: "l1", isOn: true, brightness: 85, kelvin: 3000)
+        store.scenes = [
+            HueScene(id: "sc-1", bridgeId: "b1", roomId: "r1", name: "Bright", isDynamic: true, dynamicSpeed: 0.82, brightness: 85, kelvin: 3000, paletteHex: ["#fff4e0"], actions: [originalAction]),
+            HueScene(id: "sc-2", bridgeId: "b1", roomId: "r1", name: "Relax", isDynamic: true, dynamicSpeed: nil, brightness: 45, kelvin: 2200, paletteHex: ["#ff9f43"]),
+            HueScene(id: "sc-3", bridgeId: "b1", roomId: "r1", name: "Focus", brightness: 90, kelvin: 5000, paletteHex: ["#d6e8ff"])
+        ]
+
+        // Per-scene dynamic speed takes precedence over global dynamicSpeed
+        #expect(store.effectiveDynamicSpeed(for: store.scenes[0]) == 0.82)
+        #expect(store.effectiveDynamicSpeed(for: store.scenes[1]) == 0.55)
+        #expect(store.effectiveDynamicSpeed(for: store.scenes[2]) == nil)
+
+        // Name-only edit (actions: nil, paletteHex: nil) preserves partial scene actions & palette untouched
+        store.updateScene(
+            sceneId: "sc-1",
+            name: "Bright Renamed",
+            actions: nil,
+            isDynamic: true,
+            speed: 0.9,
+            paletteHex: nil
+        )
+        let renamed = try #require(store.scenes.first(where: { $0.id == "sc-1" }))
+        #expect(renamed.name == "Bright Renamed")
+        #expect(renamed.dynamicSpeed == 0.9)
+        #expect(renamed.actions == [originalAction])
+        #expect(renamed.paletteHex == ["#fff4e0"])
+
+        // Full edit updates actions and palette
+        let editedActions = [
+            HueSceneLightAction(lightId: "l1", isOn: true, brightness: 60, hexColor: "#4ecdc4"),
+            HueSceneLightAction(lightId: "l2", isOn: true, brightness: 75, hexColor: "#ff6b6b"), // solid color on gradient strip
+            HueSceneLightAction(lightId: "l3", isOn: true, brightness: 40, kelvin: 2700)
+        ]
+        store.updateScene(
+            sceneId: "sc-1",
+            name: "Night Teal",
+            actions: editedActions,
+            isDynamic: true,
+            speed: 0.75,
+            paletteHex: ["#4ecdc4", "#ffd18c"]
+        )
+        let updated = try #require(store.scenes.first(where: { $0.id == "sc-1" }))
+        #expect(updated.name == "Night Teal")
+        #expect(updated.brightness == 58)
+        #expect(updated.actions.count == 3)
+        #expect(updated.paletteHex == ["#4ecdc4", "#ffd18c"])
+
+        // Live preview updates room light states AND clears stale gradientStops when a gradient light switches to solid color
+        #expect(!store.rooms[0].lights[1].gradientStops.isEmpty)
+        store.previewSceneDraft(roomId: "r1", actions: editedActions)
+        #expect(store.rooms[0].lights[0].hexColor == "#4ecdc4")
+        #expect(store.rooms[0].lights[0].brightness == 60)
+        #expect(store.rooms[0].lights[1].hexColor == "#ff6b6b")
+        #expect(store.rooms[0].lights[1].gradientStops.isEmpty)
+        #expect(store.rooms[0].lights[2].kelvin == 2700)
+
+        // When a paired bridge record exists without an application key, deleteScenesAsync fails cleanly and keeps scenes intact
+        store.bridges = [HueBridgeConfig(id: "b1", name: "Unpaired Bridge", ipAddress: "192.168.1.99", model: .bridgeV2, status: .pairing)]
+        let unpairedResult = await store.deleteScenesAsync(["sc-1", "sc-2"])
+        #expect(unpairedResult.deleted == 0)
+        #expect(unpairedResult.failed == 2)
+        #expect(store.scenes.count == 3)
+        #expect(store.rooms[0].activeSceneId == "sc-1")
+        #expect(store.statusToast?.contains("Unpaired Bridge is not paired") == true)
+
+        // When no bridge record exists at all, deleteScenesAsync must NOT falsely report success or delete locally
+        store.bridges = []
+        let missingBridgeResult = await store.deleteScenesAsync(["sc-1"])
+        #expect(missingBridgeResult.deleted == 0)
+        #expect(missingBridgeResult.failed == 1)
+        #expect(store.scenes.count == 3)
+        #expect(store.rooms[0].activeSceneId == "sc-1")
+        #expect(store.statusToast?.contains("Bridge unavailable") == true)
+
+        // Mixed deletion (1 succeeds, 1 fails) removes only succeeded scene and reports failure reason
+        struct TestDeleteError: LocalizedError {
+            let message: String
+            var errorDescription: String? { message }
+        }
+        let mixedResult = await store.deleteScenesAsync(["sc-1", "sc-2"]) { scene in
+            if scene.id == "sc-2" {
+                throw TestDeleteError(message: "Bridge busy")
+            }
+        }
+        #expect(mixedResult.deleted == 1)
+        #expect(mixedResult.failed == 1)
+        #expect(store.scenes.count == 2)
+        #expect(store.rooms[0].activeSceneId == nil)
+        #expect(store.statusToast?.contains("Bridge busy") == true)
+
+        // Multiple failures retain all distinct error reasons
+        let multiFailResult = await store.deleteScenesAsync(["sc-2", "sc-3"]) { scene in
+            throw TestDeleteError(message: scene.id == "sc-2" ? "Timeout" : "Forbidden")
+        }
+        #expect(multiFailResult.deleted == 0)
+        #expect(multiFailResult.failed == 2)
+        #expect(store.scenes.count == 2)
+        #expect(store.statusToast?.contains("Timeout") == true)
+        #expect(store.statusToast?.contains("Forbidden") == true)
+
+        // Confirmed bridge bulk delete removes all remaining selected scenes
+        let bulkResult = await store.deleteScenesAsync(["sc-2", "sc-3"]) { _ in }
+        #expect(bulkResult.deleted == 2)
+        #expect(bulkResult.failed == 0)
+        #expect(store.scenes.isEmpty)
+    }
 }

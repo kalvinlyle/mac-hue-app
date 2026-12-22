@@ -776,6 +776,12 @@ public final class LumenStore: ObservableObject {
 
     // MARK: - Scenes (Recall, Create, Delete on Bridge)
 
+    /// Returns the speed that should be sent when recalling a scene (per-scene speed first, falling back to global).
+    public func effectiveDynamicSpeed(for scene: HueScene) -> Double? {
+        guard scene.isDynamic else { return nil }
+        return scene.dynamicSpeed ?? dynamicSpeed
+    }
+
     public func applyScene(_ sceneId: String, toRoom roomId: String, source: EventSource = .manual) {
         guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
               let scene = scenes.first(where: { $0.id == sceneId })
@@ -789,6 +795,7 @@ public final class LumenStore: ObservableObject {
 
         if let bridge = bridges.first(where: { $0.id == rooms[rIdx].bridgeId }),
            let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
+            let recallSpeed = effectiveDynamicSpeed(for: scene)
             Task {
                 do {
                     try await client.recallScene(
@@ -796,7 +803,7 @@ public final class LumenStore: ObservableObject {
                         appKey: key,
                         sceneId: scene.id,
                         dynamic: scene.isDynamic,
-                        speed: scene.isDynamic ? dynamicSpeed : nil
+                        speed: recallSpeed
                     )
                     // Immediately sync fresh per-light states (on, brightness, kelvin, color) from the bridge
                     // after a brief transition settle so individual bulbs always match the recalled scene.
@@ -834,20 +841,54 @@ public final class LumenStore: ObservableObject {
     }
 
     public func createSceneFromCurrentRoom(name: String, roomId: String, isDynamic: Bool) {
-        guard let room = rooms.first(where: { $0.id == roomId }),
+        guard let room = rooms.first(where: { $0.id == roomId }) else { return }
+        let actions = room.lights.map { HueSceneLightAction(from: $0) }
+        let palette = isDynamic ? room.lights.compactMap(\.hexColor) : []
+        createScene(
+            name: name,
+            roomId: roomId,
+            actions: actions,
+            isDynamic: isDynamic,
+            speed: dynamicSpeed,
+            paletteHex: palette
+        )
+    }
+
+    public func createScene(
+        name: String,
+        roomId: String,
+        actions: [HueSceneLightAction],
+        isDynamic: Bool,
+        speed: Double,
+        paletteHex: [String] = [],
+        structuredPalette: HueScenePalette? = nil
+    ) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              let room = rooms.first(where: { $0.id == roomId }),
               let bridge = bridges.first(where: { $0.id == room.bridgeId }),
               let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id)
         else { return }
+
+        let clampedSpeed = max(0.0, min(1.0, speed))
+        let derivedPalette = structuredPalette?.displayHexColors.isEmpty == false
+            ? (structuredPalette?.displayHexColors ?? [])
+            : Self.deriveScenePalette(paletteHex: paletteHex, actions: actions)
+        let derivedBrightness = Self.deriveSceneBrightness(from: actions)
+        let derivedKelvin = actions.compactMap(\.kelvin).first
 
         Task {
             do {
                 guard let confirmedId = try await client.createSceneOnBridge(
                     bridgeIP: bridge.ipAddress,
                     appKey: key,
-                    name: name,
+                    name: trimmedName,
                     room: room,
+                    actions: actions,
                     isDynamic: isDynamic,
-                    speed: dynamicSpeed
+                    speed: clampedSpeed,
+                    paletteHex: isDynamic ? derivedPalette : nil,
+                    structuredPalette: isDynamic ? structuredPalette : nil
                 ) else {
                     await refreshRealBridges(silent: true)
                     showToast("Refreshed scenes from \(bridge.name)")
@@ -857,35 +898,304 @@ public final class LumenStore: ObservableObject {
                     id: confirmedId,
                     bridgeId: bridge.id,
                     roomId: room.id,
-                    name: name,
+                    name: trimmedName,
                     isDynamic: isDynamic,
-                    dynamicSpeed: isDynamic ? dynamicSpeed : nil,
-                    brightness: room.brightness,
-                    kelvin: room.lights.compactMap(\.kelvin).first,
-                    paletteHex: room.lights.compactMap(\.hexColor)
+                    dynamicSpeed: isDynamic ? clampedSpeed : nil,
+                    brightness: derivedBrightness,
+                    kelvin: derivedKelvin,
+                    paletteHex: derivedPalette,
+                    palette: isDynamic ? structuredPalette : nil,
+                    actions: actions
                 )
                 scenes.append(created)
-                logEvent(source: .manual, summary: "Created scene \"\(name)\" on \(bridge.name)", transport: "HTTPS")
-                showToast("Saved \"\(name)\" to bridge")
+                logEvent(source: .manual, summary: "Created scene \"\(trimmedName)\" on \(bridge.name)", transport: "HTTPS")
+                showToast("Saved \"\(trimmedName)\" to bridge")
             } catch {
                 showToast("Failed to save scene: \(error.localizedDescription)")
             }
         }
     }
 
-    public func deleteScene(_ sceneId: String) {
-        guard let idx = scenes.firstIndex(where: { $0.id == sceneId }) else { return }
-        let scene = scenes[idx]
-        scenes.remove(at: idx)
+    public func updateScene(
+        sceneId: String,
+        name: String,
+        actions: [HueSceneLightAction]? = nil,
+        isDynamic: Bool,
+        speed: Double,
+        paletteHex: [String]? = nil,
+        structuredPalette: HueScenePalette? = nil
+    ) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              let idx = scenes.firstIndex(where: { $0.id == sceneId })
+        else { return }
 
-        if let bridge = bridges.first(where: { $0.id == scene.bridgeId }),
+        let previous = scenes[idx]
+        let clampedSpeed = max(0.0, min(1.0, speed))
+        let finalActions = actions ?? previous.actions
+        let finalStructuredPalette = structuredPalette ?? previous.palette
+        let finalPalette: [String]
+        if let sp = structuredPalette, !sp.isEmpty {
+            finalPalette = sp.displayHexColors
+        } else if let explicitPalette = paletteHex {
+            finalPalette = Self.deriveScenePalette(paletteHex: explicitPalette, actions: finalActions)
+        } else if actions != nil && previous.paletteHex.isEmpty {
+            finalPalette = Self.deriveScenePalette(paletteHex: [], actions: finalActions)
+        } else {
+            finalPalette = previous.paletteHex
+        }
+        let derivedBrightness = actions.flatMap { Self.deriveSceneBrightness(from: $0) } ?? previous.brightness
+        let derivedKelvin = actions != nil ? finalActions.compactMap(\.kelvin).first : previous.kelvin
+
+        let updated = HueScene(
+            id: previous.id,
+            bridgeId: previous.bridgeId,
+            roomId: previous.roomId,
+            name: trimmedName,
+            isDynamic: isDynamic,
+            dynamicSpeed: isDynamic ? clampedSpeed : nil,
+            brightness: derivedBrightness,
+            kelvin: derivedKelvin,
+            paletteHex: finalPalette,
+            palette: finalStructuredPalette,
+            actions: finalActions
+        )
+        scenes[idx] = updated
+
+        if let bridge = bridges.first(where: { $0.id == previous.bridgeId }),
            let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) {
             Task {
-                try? await client.deleteResource(bridgeIP: bridge.ipAddress, appKey: key, endpoint: "scene", id: scene.id)
+                do {
+                    try await client.updateSceneOnBridge(
+                        bridgeIP: bridge.ipAddress,
+                        appKey: key,
+                        sceneId: sceneId,
+                        name: trimmedName,
+                        actions: actions,
+                        isDynamic: isDynamic,
+                        speed: clampedSpeed,
+                        paletteHex: isDynamic ? paletteHex : nil,
+                        structuredPalette: isDynamic ? structuredPalette : nil
+                    )
+                    logEvent(source: .manual, summary: "Updated scene \"\(trimmedName)\" on \(bridge.name)", transport: "HTTPS")
+                    showToast("Updated scene \"\(trimmedName)\"")
+                } catch {
+                    if let revertIdx = scenes.firstIndex(where: { $0.id == sceneId }) {
+                        scenes[revertIdx] = previous
+                    }
+                    showToast("Failed to update scene: \(error.localizedDescription)")
+                }
+            }
+        } else {
+            logEvent(source: .manual, summary: "Updated scene \"\(trimmedName)\"", transport: "Local")
+            showToast("Updated scene \"\(trimmedName)\"")
+        }
+    }
+
+    public func duplicateScene(_ sceneId: String, targetRoomId: String? = nil, newName: String? = nil) {
+        guard let source = scenes.first(where: { $0.id == sceneId }) else { return }
+        let destRoomId = targetRoomId ?? source.roomId
+        guard let destRoomId,
+              let destRoom = rooms.first(where: { $0.id == destRoomId })
+        else { return }
+
+        let copyName = (newName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "\(source.name) Copy"
+
+        let mappedActions: [HueSceneLightAction]
+        if destRoom.id == source.roomId && !source.actions.isEmpty {
+            mappedActions = source.actions
+        } else if !source.actions.isEmpty {
+            // Map source light actions across the destination room's lights so copying between rooms works cleanly.
+            mappedActions = destRoom.lights.enumerated().map { idx, light in
+                let template = source.actions[idx % source.actions.count]
+                return HueSceneLightAction(
+                    lightId: light.id,
+                    isOn: template.isOn,
+                    brightness: light.brightness != nil ? (template.brightness ?? light.brightness) : nil,
+                    hexColor: light.supportsColor ? template.hexColor : nil,
+                    kelvin: light.supportsKelvin ? (template.kelvin ?? (light.supportsColor ? nil : source.kelvin)) : nil,
+                    gradientStops: light.isGradient ? template.gradientStops : []
+                )
+            }
+        } else {
+            // Fallback when the bridge scene didn't include per-light actions: use scene palette/brightness/kelvin.
+            mappedActions = destRoom.lights.enumerated().map { idx, light in
+                let hex = light.supportsColor && !source.paletteHex.isEmpty
+                    ? source.paletteHex[idx % source.paletteHex.count]
+                    : nil
+                return HueSceneLightAction(
+                    lightId: light.id,
+                    isOn: true,
+                    brightness: light.brightness != nil ? (source.brightness ?? light.brightness ?? 100) : nil,
+                    hexColor: hex,
+                    kelvin: hex == nil && light.supportsKelvin ? (source.kelvin ?? light.kelvin ?? 3000) : nil
+                )
             }
         }
-        logEvent(source: .manual, summary: "Deleted scene \"\(scene.name)\"", transport: "HTTPS")
-        showToast("Deleted scene \"\(scene.name)\"")
+
+        createScene(
+            name: copyName,
+            roomId: destRoom.id,
+            actions: mappedActions,
+            isDynamic: source.isDynamic,
+            speed: source.dynamicSpeed ?? dynamicSpeed,
+            paletteHex: source.paletteHex,
+            structuredPalette: source.palette
+        )
+    }
+
+    /// Sends a scene draft's per-light actions to the physical lights for live preview before saving.
+    public func previewSceneDraft(roomId: String, actions: [HueSceneLightAction]) {
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+        let byLightId = Dictionary(uniqueKeysWithValues: actions.map { ($0.lightId, $0) })
+
+        for lIdx in rooms[rIdx].lights.indices {
+            let lightId = rooms[rIdx].lights[lIdx].id
+            guard let act = byLightId[lightId] else { continue }
+            rooms[rIdx].lights[lIdx].isOn = act.isOn
+            if let bri = act.brightness {
+                rooms[rIdx].lights[lIdx].brightness = bri
+            }
+            let preferColor: Bool
+            if !act.gradientStops.isEmpty && rooms[rIdx].lights[lIdx].isGradient {
+                rooms[rIdx].lights[lIdx].gradientStops = act.gradientStops
+                rooms[rIdx].lights[lIdx].hexColor = act.gradientStops.first
+                rooms[rIdx].lights[lIdx].kelvin = nil
+                preferColor = true
+            } else if let hex = act.hexColor, rooms[rIdx].lights[lIdx].supportsColor {
+                rooms[rIdx].lights[lIdx].gradientStops = []
+                rooms[rIdx].lights[lIdx].hexColor = hex
+                rooms[rIdx].lights[lIdx].kelvin = nil
+                preferColor = true
+            } else if let k = act.kelvin, rooms[rIdx].lights[lIdx].supportsKelvin {
+                rooms[rIdx].lights[lIdx].gradientStops = []
+                rooms[rIdx].lights[lIdx].kelvin = k
+                rooms[rIdx].lights[lIdx].hexColor = ColorMath.hex(fromKelvin: k)
+                preferColor = false
+            } else {
+                rooms[rIdx].lights[lIdx].gradientStops = []
+                preferColor = false
+            }
+            scheduleSingleLightPush(rooms[rIdx].lights[lIdx], preferColor: preferColor, immediate: true)
+        }
+        recomputeRoomSummary(at: rIdx)
+        manuallyOverriddenRoomIds.insert(roomId)
+    }
+
+    public func deleteScene(_ sceneId: String) {
+        Task {
+            _ = await deleteScenesAsync([sceneId])
+        }
+    }
+
+    public func deleteScenes(_ sceneIds: Set<String>) {
+        Task {
+            _ = await deleteScenesAsync(sceneIds)
+        }
+    }
+
+    @discardableResult
+    public func deleteScenesAsync(
+        _ sceneIds: Set<String>,
+        deleteOverride: (@Sendable (HueScene) async throws -> Void)? = nil
+    ) async -> (deleted: Int, failed: Int) {
+        guard !sceneIds.isEmpty else { return (0, 0) }
+        let targets = scenes.filter { sceneIds.contains($0.id) }
+        guard !targets.isEmpty else { return (0, 0) }
+
+        var succeededIds: Set<String> = []
+        var succeededNames: [String] = []
+        var failedCount = 0
+        var failureReasons: [String] = []
+
+        func recordFailure(_ reason: String) {
+            failedCount += 1
+            if !failureReasons.contains(reason) {
+                failureReasons.append(reason)
+            }
+        }
+
+        for scene in targets {
+            if let deleteOverride {
+                do {
+                    try await deleteOverride(scene)
+                    succeededIds.insert(scene.id)
+                    succeededNames.append(scene.name)
+                } catch {
+                    recordFailure(error.localizedDescription)
+                }
+            } else {
+                guard let bridge = bridges.first(where: { $0.id == scene.bridgeId }) else {
+                    recordFailure("Bridge unavailable")
+                    continue
+                }
+                guard let key = KeychainStore.loadApplicationKey(forBridgeId: bridge.id) else {
+                    recordFailure("\(bridge.name) is not paired")
+                    continue
+                }
+                do {
+                    try await client.deleteResource(
+                        bridgeIP: bridge.ipAddress,
+                        appKey: key,
+                        endpoint: "scene",
+                        id: scene.id
+                    )
+                    succeededIds.insert(scene.id)
+                    succeededNames.append(scene.name)
+                } catch {
+                    recordFailure(error.localizedDescription)
+                }
+            }
+        }
+
+        if !succeededIds.isEmpty {
+            scenes.removeAll { succeededIds.contains($0.id) }
+            for rIdx in rooms.indices {
+                if let active = rooms[rIdx].activeSceneId, succeededIds.contains(active) {
+                    rooms[rIdx].activeSceneId = nil
+                }
+            }
+        }
+
+        let deletedCount = succeededIds.count
+        let reasonSummary = failureReasons.isEmpty ? "Bridge error" : failureReasons.joined(separator: "; ")
+        if failedCount == 0 {
+            let label = deletedCount == 1 ? "\"\(succeededNames[0])\"" : "\(deletedCount) scenes"
+            logEvent(source: .manual, summary: "Deleted \(label)", transport: "HTTPS")
+            showToast("Deleted \(label)")
+        } else if deletedCount == 0 {
+            let label = targets.count == 1 ? "\"\(targets[0].name)\"" : "\(targets.count) scenes"
+            logEvent(source: .manual, summary: "Failed to delete \(label): \(reasonSummary)", transport: "HTTPS")
+            showToast("Failed to delete \(label): \(reasonSummary)")
+        } else {
+            let summary = "Deleted \(deletedCount) \(deletedCount == 1 ? "scene" : "scenes"); \(failedCount) failed: \(reasonSummary)"
+            logEvent(source: .manual, summary: summary, transport: "HTTPS")
+            showToast(summary)
+        }
+        return (deleted: deletedCount, failed: failedCount)
+    }
+
+    private static func deriveScenePalette(paletteHex: [String], actions: [HueSceneLightAction]) -> [String] {
+        let explicit = paletteHex.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        if !explicit.isEmpty { return explicit }
+        var derived: [String] = []
+        for act in actions where act.isOn {
+            if !act.gradientStops.isEmpty {
+                derived.append(contentsOf: act.gradientStops)
+            } else if let hex = act.hexColor {
+                derived.append(hex)
+            } else if let k = act.kelvin {
+                derived.append(ColorMath.hex(fromKelvin: k))
+            }
+        }
+        return derived
+    }
+
+    private static func deriveSceneBrightness(from actions: [HueSceneLightAction]) -> Int? {
+        let onBris = actions.filter(\.isOn).compactMap(\.brightness)
+        guard !onBris.isEmpty else { return nil }
+        return Int(round(Double(onBris.reduce(0, +)) / Double(onBris.count)))
     }
 
     public func allLightsOff(source: EventSource = .manual) {
@@ -1441,7 +1751,7 @@ public final class LumenStore: ObservableObject {
                 brightness: light.brightness,
                 hexColor: (preferColor && light.supportsColor) ? light.hexColor : nil,
                 kelvin: (!preferColor && light.supportsKelvin) ? light.kelvin : nil,
-                gradientStops: light.isGradient ? light.gradientStops : nil
+                gradientStops: (light.isGradient && !light.gradientStops.isEmpty) ? light.gradientStops : nil
             )
         }
     }
